@@ -44,17 +44,18 @@ function comparison(before, after, unit, effect, rank) {
   const tag = !change || !effect ? '' : (change > 0n) === (effect > 0) ? 'buff' : 'nerf'
   const pctUnit = unit === '%' ? '%' : ''
   const suffix = unit && !pctUnit ? ' ' + unit : ''
-  let text = (sign[tag] ?? '') + (rank ? 'Ранг ' + rank + ' — ' : '') +
-    before.replace('.', ',') + pctUnit + ' → **' + after.replace('.', ',') + pctUnit + '**' + suffix
+  const amounts = (rank ? 'Ранг ' + rank + ' — ' : '') +
+    before.replace('.', ',') + pctUnit + ' → **' + after.replace('.', ',') + pctUnit + '**'
+  let delta = ''
   if (base && change) {
     const absolute = change < 0n ? -change : change
     const hundredths = (10000n * absolute + base / 2n) / base
     const digits = String(hundredths).padStart(3, '0')
     const percent = (digits.slice(0, -2) + ',' + digits.slice(-2)).replace(/,?0{1,2}$/, '')
-    text += hundredths ? ' (' + (change > 0n ? '+' : '−') + percent + '%)' :
+    delta = hundredths ? ' (' + (change > 0n ? '+' : '−') + percent + '%)' :
       change > 0n ? ' (рост менее 0,01%)' : ' (снижение менее 0,01%)'
   }
-  return { text, tag }
+  return { text: (sign[tag] ?? '') + amounts + suffix + delta, compact: amounts + delta, tag }
 }
 
 function ranked(line, match, key) {
@@ -74,7 +75,47 @@ function ranked(line, match, key) {
     rows.push({ rank, ...comparison(before, after, commonUnit, effect, rank) })
     if (!separator || separator.startsWith('.')) break
   }
-  return { head, rows, tail: line.slice(byRank.lastIndex) }
+  return { head, rows, unit: commonUnit, tail: line.slice(byRank.lastIndex) }
+}
+
+const measures = new Map([
+  ['урона', 'Поглощение урона'],
+  ['физического урона', 'Поглощение физического урона'],
+  ['урона от огня', 'Поглощение урона от огня'],
+  ['урона от магии льда', 'Поглощение урона от магии льда'],
+])
+
+// Only collapse a shared direction and unit when the source explicitly ties every row to one spell.
+export function spellRanks(line, key, abilities, render, dataOnly) {
+  const match = range.exec(line)
+  if (!match || !abilities?.length) return
+  const parsed = ranked(line, match, key)
+  if (!parsed) return
+  const { rows, unit, tail } = parsed
+  const tag = rows[0].tag
+  if (!tag || rows.some(r => r.tag !== tag)) return
+  const heading = line.slice(0, match.index)
+  const data = heading.startsWith('Данные игры · ')
+  const text = data ? heading.slice('Данные игры · '.length) : heading
+  const change = /^(.+): (Поглощает|Похищает) (больше|меньше) (.+) $/u.exec(text)
+  if (!change || (change[3] === 'больше') !== (tag === 'buff')) return
+  const drain = change[2] === 'Похищает'
+  const label = drain ? (change[4] === 'здоровья' && 'Здоровье в секунду') : measures.get(change[4])
+  if (!label || unit !== (drain ? 'ед. в секунду' : 'ед.')) return
+  const names = abilities.filter(({ name }) => change[1] === name || change[1].endsWith(': ' + name))
+  if (names.length !== 1) return
+  const { name } = names[0]
+  const spec = change[1].slice(0, -name.length).replace(/: $/u, '')
+  const title = [sign[tag] + '**' + render(name) + '**', spec && render(spec), data && !dataOnly && 'Данные игры']
+  const same = /^(\d{1,2})-й ранг по-прежнему (поглощает|похищает) (\d+) (ед\.|ед\. в секунду\.)(?:, (?:а|и) (.+))?$/u.exec(tail)
+  let last = tail
+  if (same && +same[1] > +match[2] && same[2] === change[2].toLowerCase() &&
+      same[4] === (drain ? 'ед. в секунду.' : 'ед.')) {
+    last = 'Ранг ' + same[1] + ' — ' + same[3] + ' без изменений'
+    if (same[5]) last += '\n' + same[5][0].toUpperCase() + same[5].slice(1)
+  }
+  return [title.filter(Boolean).join(' · '), label, ...rows.map(r => r.compact), ...last.split('\n').map(render)]
+    .filter(Boolean).join('\n')
 }
 
 function ordered(line, key, match, explicitRanks) {

@@ -512,6 +512,33 @@ test('Russian punctuation, narrow spaces, and typographical signs render as text
   assert.equal(parsed.sections[0].lines[0], '«Огонь» — −15%, 1–2 сек. × 3…')
 })
 
+test('lead with the actual change and preserve the separate client and snapshot dates', () => {
+  const preamble = 'Хотфикс к клиенту от 9 декабря, впервые замеченный в копии хотфиксов игровых миров, которую Raidbots сделал в 17:37 UTC 11 декабря.'
+  const patch = article('<p>' + preamble + ' Blizzard не публиковала к нему заметок. Усилены щиты.</p>')
+  const text = formatPatch(entry, patch)[0].embeds[0].description
+  assert.match(text, /Усилены щиты\.\n\nКлиент от 9 декабря\. Снимок Raidbots в 17:37 UTC 11 декабря\. Заметок Blizzard нет\./u)
+  const other = article('<p>' + preamble + ' Другой контекст.</p>')
+  assert.ok(formatPatch(entry, other)[0].embeds[0].description.includes(preamble + ' Другой контекст.'))
+})
+
+test('a spell card uses the exact linked ability, one direction mark and the original unchanged rank', () => {
+  const icon = '<:wow_aaaaaaaaaaaaaaaaaaaaaaaa:223456789012345678>'
+  const parsed = article(`<p>Хотфикс к клиенту от 9 декабря, впервые замеченный в копии хотфиксов игровых миров, которую Raidbots сделал в 17:37 UTC 11 декабря.</p>
+    <details data-class="priest"><summary>Жрец</summary><h4>Послушание</h4><ul><li>
+      <a class="pn-live-spell" href="/ru/spellbook/priest#s=priest-power-word-shield" data-spell="priest-power-word-shield"><img src="/icon/spell_holy_powerwordshield.jpg">Слово силы: Щит</a>: Поглощает больше урона на рангах 1–9: 62 ед. вместо 48 на 1-м ранге и 822 вместо 769 на 9-м. 10-й ранг по-прежнему поглощает 928 ед.
+    </li></ul></details>`)
+  for (const emojis of [new Map([['spell_holy_powerwordshield', icon]]), new Map()]) {
+    const [header, priest] = formatPatch(entry, parsed, Infinity, true, emojis)[0].embeds
+    assert.match(header.description, /Данные игры/u)
+    const name = emojis.size ? icon + '\u00a0Слово силы: Щит' : 'Слово силы: Щит'
+    assert.equal(priest.description, [
+      '🟢 **' + name + '** · Послушание', 'Поглощение урона',
+      'Ранг 1 — 48 → **62** (+29,17%)', 'Ранг 9 — 769 → **822** (+6,89%)',
+      'Ранг 10 — 928 без изменений',
+    ].join('\n'))
+  }
+})
+
 test('a singular client snapshot keeps the status and individual rank changes inside Discord limits', () => {
   const snapshot = article(`<p>Хотфикс к клиенту от 9 декабря, впервые замеченный в копии хотфиксов игровых миров, которую Raidbots сделал в 17:37 UTC 11 декабря.</p>
     <section data-class="mage"><h3>Маг</h3><ul><li>Ледяная преграда: Поглощает больше урона на рангах 1–3: 591 ед. вместо 493 на 1-м ранге и 838 вместо 762 на 3-м. 4-й ранг без изменений.</li></ul></section>`)

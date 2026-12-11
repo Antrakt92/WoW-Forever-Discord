@@ -1,9 +1,11 @@
+import { briefInstructions, reviewedBrief, recipeTerms } from './brief.mjs'
+import { cleanProse, supportedProse, distinctProse } from './editorial.mjs'
 import { newsStatus } from '../forever-spell-icons/status.mjs'
 import { newsSettings } from '../forever-spell-icons/publisher.mjs'
 import { discordBot } from '../forever-spell-icons/discord-bot.mjs'
 import { identifiedNewsAbilities, newsClasses } from '../forever-spell-icons/news-match.mjs'
 import { spellbookLookup } from '../forever-spell-icons/spellbook-cache.mjs'
-import { correctPublishedCard, articleImage, discordWebhookVerified, publishNews, syncNewsIndex, readArchivedReceipt } from './discord.mjs'
+import { refreshPublishedNews, reviseNewsCard, newsCard, correctPublishedCard, articleImage, discordWebhookVerified, publishNews, syncNewsIndex, readArchivedReceipt } from './discord.mjs'
 import { balanceEvidence, normalizePercentUnits } from './balance.mjs'
 import { activeHolds, holdHealth, reportOverdueHolds, updateHolds } from './holds.mjs'
 
@@ -402,7 +404,7 @@ const FALLBACK_TITLE = 'Изменения баланса WoW Forever'
 const FALLBACK_DETAIL = 'Числа и условия изменений приведены в оригинале Wowhead.'
 
 export async function translateArticle(ai, item) {
-  return (await draftArticle(ai, item)).translation
+  return await reviewedBrief(item) ?? (await draftArticle(ai, item)).translation
 }
 
 async function draftArticle(ai, { title, context, body }, review = false) {
@@ -419,15 +421,19 @@ async function draftArticle(ai, { title, context, body }, review = false) {
   const terms = glossary.filter(([pattern]) => pattern.test(source))
   const balance = balanceEvidence(body, terms)
   const facts = [...balance.facts, ...verifiedFacts(title, body)]
-  const names = terms.map(([, name]) => name).filter(Boolean).join('; ')
+  if (liveShields && body.includes('Ice Barrier')) {
+    // Conflicting rank labels must not become claims about the final rank.
+    for (let i = facts.length - 1; i >= 0; i--) {
+      if (/ледян\p{L}+ преград|ice barrier/iu.test(facts[i].text)) facts.splice(i, 1)
+    }
+  }
+  const names = [...terms.map(([, name]) => name), ...recipeTerms(source)].filter(Boolean).join('; ')
   const sourcePercentages = new Set(percentages(source))
   const supported = (line, reference = source) =>
-    !(weekly && outsideForever.test(line)) &&
+    supportedProse(line, reference) && !(liveShields && /максимальн|последн|старш|высш/iu.test(line)) && !(weekly && outsideForever.test(line)) &&
     protectedTerms.every(([english, translated]) =>
       !translated.test(line) || english.test(reference)) && percentages(line).every(value => sourcePercentages.has(value)) &&
-    balance.supports(line) &&
-    !Array.from(line.matchAll(/(?:(?![\p{Script=Cyrillic}\p{Script=Latin}])\p{L})+/gu), ([word]) => word)
-      .some(word => !reference.includes(word))
+    balance.supports(line)
   const result = await ai.run(MODEL, {
     messages: [
       {
@@ -437,16 +443,16 @@ async function draftArticle(ai, { title, context, body }, review = false) {
             'Keep all conditions. Skip uncertain details, never mix alphabets in a word. Return a headline and a distinct lead. ' : '') +
           'Cover WoW Forever only in multi-game roundups. Skip other game editions and unrelated store promotions. ' +
           'Use idiomatic Russian, agree adjectives with their nouns, and rewrite English word order, passive voice and puns where needed. ' +
-          'Line 1: a standalone Russian headline up to 140 characters. ' +
+          briefInstructions(title) + 'Line 1: a standalone Russian headline up to 140 characters. ' +
           (body ? 'Line 2: one or two Russian sentences that explain what happened, where and why it matters, up to 300 characters. ' +
             'Then use as many concise bullets as needed for distinct facts, each starting with "- " on its own line. ' +
-            'Write an original factual digest for Discord readers who will not open the link. Include every material change stated in the source. ' +
-            'Cover every source section with actual changes, including dungeon and quest fixes even when the headline is about classes. ' +
+            'Write an original factual digest for Discord readers who will not open the link. Prioritize what changes for players. Group related changes without listing every recipe or rank. ' +
+            'Keep relevant dungeon and quest fixes even when the headline is about classes. ' +
             'For new content give the date and time zone, location, group size, entry requirements and rewards if stated. ' +
             'For late-breaking tuning, put announced deployment dates in the lead and say which changes are planned versus already live. ' +
             'If the source does not assign individual changes to a rollout date, do not infer that mapping. ' +
             'For class tuning, group bullets by class or spec and preserve key old and new numbers next to each ability and its conditions. ' +
-            'Use one change per bullet. Keep the affected class, spell, and target attached to their own change. ' +
+            'Use one topic per bullet. Keep the affected class, spell, and target attached to their own change. ' +
             'When comparing specs, preserve which specs lead, which lag, and whose opinion is being quoted. ' +
             'Never guess a localized proper name; preserve the exact English name if unsure. ' +
             'Prefer compact numerical comparisons over broad phrases like “damage increased”. ' +
@@ -480,9 +486,11 @@ async function draftArticle(ai, { title, context, body }, review = false) {
     temperature: 0.1,
     max_tokens: body ? 900 : 200,
   })
+  if (result?.finish_reason === 'length' || result?.finishReason === 'length') throw new TranslationQualityError('Truncated response')
   const raw = typeof result?.response === 'string' ? result.response.trim() : ''
+  const normalized = raw.split(/\r?\n/).map(cleanProse).join('\n')
   const response = terms.reduce((text, [, , replacements = []]) => replacements.reduce(
-    (line, [pattern, name]) => line.replace(pattern, name), text), raw)
+    (line, [pattern, name]) => line.replace(pattern, name), text), normalized)
   if (body) {
     const [generatedHeadline, ...lines] = response.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
     const headlineSource = protectedTerms.some(([english]) => english.test(title)) ? title : source
@@ -500,12 +508,11 @@ async function draftArticle(ai, { title, context, body }, review = false) {
       .filter(line => supportedDetail(line, 600) && line !== headline)
     const balanceRejected = [lead, ...rawPoints].some(line => line && !balance.supports(line))
     const verifiedLead = liveShields ? 'Правки уже действуют на игровых серверах.' :
-      supportedDetail(lead, 300) && !bullets.test(lead) && lead !== headline ? lead :
+      supportedDetail(lead, 300) && !bullets.test(lead) && distinctProse([lead], [headline]).length ? lead :
       points.find(point => point.length <= 300) ?? facts[0]?.text ?? rollout
     const description = verifiedLead ?? (balanceRejected ? FALLBACK_DETAIL : undefined)
     if (!description && !points.length) throw new TranslationQualityError('Missing Russian news digest')
-    const highlights = [...new Set([...(rollout ? [rollout] : []), ...facts.map(fact => fact.text), ...points])]
-      .filter(point => point !== description)
+    const highlights = distinctProse([...(rollout ? [rollout] : []), ...facts.map(fact => fact.text), ...points], [headline, description])
     return { translation: { title: headline, ...(description && { description }), highlights },
       needsReview: !validHeadline || !verifiedLead && balanceRejected || [lead, ...rawPoints].some(line => repeatedWord.test(line)) }
   }
@@ -546,7 +553,7 @@ async function translateWithReview(ai, item, reserve) {
 }
 
 export async function refresh(storage, ai, startAt, transport = fetch, now = Date.now(), clock = Date.now,
-  { discordPublishSince, discordExistingIds, getAbilities } = {}) {
+  { discordPublishSince, discordExistingIds, getAbilities, editPublished } = {}) {
   const started = clock()
   const currentTime = () => now + Math.max(0, clock() - started)
   const cutoff = Date.parse(startAt)
@@ -747,10 +754,14 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
     // A replacement for a tracked article may need staging even when new deliveries are paused.
     if (!ready(item) || item.awaitingCapacity ||
         eligibleForDiscord?.(item) && !hasExistingSlot(item) && state.discordPrepared.length >= MAX_DISCORD_PREPARED) continue
-    if (!await reserve()) break
-    const reviewed = await translateWithReview(ai, item, reserve)
+    const direct = await reviewedBrief(item)
+    if (!direct && !await reserve()) break
+    const reviewed = direct ? { translation: direct } : await translateWithReview(ai, item, reserve)
     try {
       if (reviewed.error) throw reviewed.error
+      if (eligibleForDiscord?.(item) && (reviewed.translation.description === FALLBACK_DETAIL || reviewed.translation.title === FALLBACK_TITLE)) {
+        throw new TranslationQualityError("No verifiable summary")
+      }
       const { translation } = reviewed
       const hash = eligibleForDiscord?.(item) ? corrections.get(item.id) ?? await sourceHash(item) : undefined
       let abilities = []
@@ -787,6 +798,36 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
       console.warn('Wowhead headline translation failed', { id: item.id, reason: error.message })
     }
     await storage.put('news', state)
+  }
+  if (editPublished && items && !attempted && !state.queue.length &&
+      !state.discordPrepared.length && !state.discordRevisions.length) {
+    const { env, transport: fetcher } = editPublished
+    try {
+      // Only revise these two known bad historical cards if the exact original is still there.
+      let handled = false
+      for (const article of state.published) {
+        const input = sourceById.get(article.id)
+        if (!input || article.date !== input.date || !eligibleForDiscord?.(input) ||
+            !confirmed[article.id] || confirmed[article.id].cardHash || confirmed[article.id].editRetry > now) continue
+        const direct = await reviewedBrief(input)
+        if (!direct || article.title === direct.title) continue
+        const senderId = article.id === '384200' ? env.DISCORD_BOT_ID : undefined
+        if (article.id === '384200' && !senderId) continue
+        const updated = { ...article, ...direct, sourceHash: await sourceHash(input) }
+        const previousCard = newsCard(article)
+        await reviseNewsCard(storage, env, state, article, updated, { now: currentTime(), fetcher, senderId, previousCard })
+        handled = true
+        break
+      }
+      if (!handled) await refreshPublishedNews(storage, env, state, sourceById, {
+        now: currentTime(), fetcher, sourceHash, getAbilities,
+        translate: async item => {
+          const direct = await reviewedBrief(item)
+          if (direct) return { translation: direct }
+          return await reserve() ? translateWithReview(ai, item, reserve) : undefined
+        },
+      })
+    } catch { console.warn('Published news update deferred') }
   }
   return { found: observed.length, translated, pending: state.queue.length }
 }
@@ -838,6 +879,7 @@ export async function runNewsCycle(storage, env, transport = fetch, now = Date.n
   const cycle = await refresh(storage, env.AI, env.PUBLISH_SINCE, transport, now, clock, {
     discordPublishSince: env.DISCORD_PUBLISH_SINCE,
     discordExistingIds: env.DISCORD_EXISTING_IDS,
+    editPublished: !publisherError && env.DISCORD_PUBLISH_SINCE ? { env, transport } : undefined,
     getAbilities: bot ? newsAbilityLookup(storage, bot, transport, now) : undefined,
   }).then(
     result => ({ result }), error => ({ error }),
@@ -870,7 +912,11 @@ export async function runNewsCycle(storage, env, transport = fetch, now = Date.n
   if (delivery && !delivery.queued && !delivery.sent && saved?.published) {
     await correctPublishedCard(storage, env, saved, transport).catch(() => console.warn('News correction deferred'))
   }
-  if (delivery) await syncNewsIndex(env, storage, saved?.published ?? []).catch(() => console.warn('News index unavailable'))
+  if (delivery) {
+    const blocked = delivery.uncertain > 0 || (saved && holdHealth(activeHolds(saved), now).overdue) ||
+      saved?.queue?.some(item => item.failures >= 3 && now - item.firstSeenAt >= 30 * 60_000)
+    await syncNewsIndex(env, storage, saved?.published ?? [], blocked).catch(() => console.warn('News index unavailable'))
+  }
   return delivery ? { ...cycle.result, discord: delivery } : cycle.result
 }
 
@@ -901,8 +947,12 @@ export class NewsStore {
       try {
         const settings = await newsSettings(this.env, this.storage)
         const bot = discordBot(settings, this.env.DISCORD_CHANNEL_ID)
-        headers['x-feed-sender'] = bot && now >= bot.from ? 'bot' : 'webhook'
-        headers['x-feed-discord'] = discordWebhookVerified(delivery, this.env.DISCORD_NEWS_WEBHOOK,
+        const fallback = bot && now >= bot.from && settings.DISCORD_WEBHOOK_FALLBACK === 'true' &&
+          delivery?.fallbackFor?.id === bot.id && delivery.fallbackFor.guildId === bot.guildId &&
+          discordWebhookVerified(delivery, this.env.DISCORD_NEWS_WEBHOOK, this.env.DISCORD_CHANNEL_ID, now)
+        if (fallback) headers['x-feed-discord-fallback'] = 'true'
+        headers['x-feed-sender'] = bot && now >= bot.from && !fallback ? 'bot' : 'webhook'
+        headers['x-feed-discord'] = fallback || discordWebhookVerified(delivery, this.env.DISCORD_NEWS_WEBHOOK,
           this.env.DISCORD_CHANNEL_ID, now, bot) ? 'verified' : 'awaiting-verification'
       } catch {
         headers['x-feed-discord'] = 'configuration-error'
@@ -931,6 +981,8 @@ export class NewsStore {
     const translationOverdue = overdue.some(item => !paused(item))
     const quotaLimited = state?.attempts >= MAX_PER_DAY && !state.lastTranslationFailed &&
       state.day === utcDay(now)
+    headers['x-feed-ai-attempts'] = String(state?.day === utcDay(now) ? state.attempts ?? 0 : 0)
+    headers['x-feed-ai-limit'] = String(MAX_PER_DAY)
     let issue
     if (staleSource) issue = 'source-stale'
     else if (untrusted) issue = 'source-untrusted'

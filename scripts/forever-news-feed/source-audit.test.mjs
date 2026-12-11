@@ -44,7 +44,7 @@ test('known glossary names repair the recorded Hunter hotfix mistranslations onl
 
   const unrelated = store()
   await refresh(unrelated, ai, cutoff,
-    async () => new Response(rss(item(1, body('Mage news: the community held a gathering.')))), now, () => 0)
+    async () => new Response(rss(item(1, body('Mage news: Rafa now has a 30 second cooldown.')))), now, () => 0)
   assert.doesNotMatch(prompt, /Volley = Град стрел/)
   assert.ok((await unrelated.get('news')).published[0].highlights.some(line => line.includes('Рафа')))
 })

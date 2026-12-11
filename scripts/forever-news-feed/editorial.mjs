@@ -1,0 +1,89 @@
+import { normalizePercentUnits } from './balance.mjs'
+
+// Preserve line breaks and control bytes for the worker's existing validation.
+export function cleanProse(line) {
+  if (typeof line !== 'string') return ''
+  return line.replace(/[\p{Zs}]+/gu, ' ').trim()
+    .replace(/^(?:заголовок|headline|лид|краткое содержание|ключевые изменения|итог|резюме):\s+/iu, '')
+    .replace(/^(?:#{1,4} )?([-•] )?\*\*([^*]+)\*\*$/u, '$1$2')
+}
+
+// Do not translate a partial item name or silently finish a sentence the model cut off.
+const fragments = /(?:\.{3}|…|[,;:–—→/-]|(?:^|\s)(?:и|или|но|чтобы|без|с|в|от|к|за|по|для|на|под|при|из|до|что|как|теперь|вместо|[а-яё]))[.!]?$/iu
+const generic = /^(?:(?:изменения|новости|хотфикс|обновление)(?: в| для| по)? (?:world of warcraft|wow):? forever|почему (?:цифры|значения) отличаются|что (?:это значит|изменилось)|(?:читайте|прочитайте|смотрите|подробности|подробнее).{0,55}на wowhead)[.!?]?$/iu
+const mojibake = /(?:[РС][\u0400-\u04ff\u0080-\u00bf\u2000-\u206f]){3}/u
+const broken = /истощение жизни войны|из кложи|(?:^| )\p{L}+ая (?:Potion|Flask|Elixir) |(?:Potion|Flask|Elixir) [А-ЯЁ]\p{L}* (?:теперь|требует)|щит mana shield|улучшени[ея] игрового опыта/iu
+const unsupported = /[^\p{Script=Cyrillic}\p{Script=Latin}\p{P}\p{S}\p{Zs}0-9]|[\p{Script=Cyrillic}][\p{Script=Latin}]|[\p{Script=Latin}][\p{Script=Cyrillic}]|\uFFFD/u
+
+function complete(text) {
+  if (!text || fragments.test(text) || generic.test(text) || broken.test(text) || mojibake.test(text) || unsupported.test(text)) return false
+  for (const [left, right] of ['()', '[]', '«»', '“”']) {
+    if (text.split(left).length !== text.split(right).length) return false
+  }
+  return text.split('"').length % 2 === 1
+}
+
+const unit = [
+  ['min', /^(?:minutes?|mins?)\b|^мин(?:ут\p{L}*)?(?!\p{L})/iu],
+  ['hour', /^(?:hours?|hrs?)\b|^час(?:а|ов)?(?!\p{L})/iu],
+  ['sec', /^(?:seconds?|secs?)\b|^сек(?:унд\p{L}*)?(?!\p{L})/iu],
+  ['players', /^(?:players?|man)\b|^игрок(?:а|ов)?(?!\p{L})/iu],
+  ['%', /^%/u],
+]
+
+function* numbers(input, english) {
+  const text = normalizePercentUnits(input)
+    .replace(/\b(?:one|an?) (hour|minute|second)\b/gi, '1 $1')
+    .replace(english ? /(?<=\d),(?=\d{3}(?:[^\d]|$))/g :
+      /(?<=\d)[ \u00a0\u202f](?=\d{3}(?:[^\d]|$))/g, '')
+  const values = []
+  for (const match of text.matchAll(/\d{1,2}(?::\d\d)?\s*(?:am|pm)\b|\d{1,2}:\d\d|\d+(?:[.,]\d+)?/gi)) {
+    const [digits] = match
+    if (digits.includes(':') || /[ap]m$/i.test(digits)) {
+      const [hour, minute = '00'] = digits.replace(/\s*[ap]m$/i, '').split(':')
+      const h = /[ap]m$/i.test(digits) ? +hour % 12 + (/pm$/i.test(digits) ? 12 : 0) : +hour
+      values.push({ value: h + ':' + minute, kind: 'clock' })
+      continue
+    }
+    const before = text.slice(Math.max(0, match.index - 12), match.index)
+    const after = text.slice(match.index + digits.length, match.index + digits.length + 28).replace(/^[- ]*/, '')
+    const kind = /(?:^|\s)(?:ranks?|ранг\p{L}*) $/iu.test(before) || /^(?:(?:[йм]|го) )?ранг\p{L}*/iu.test(after)
+      ? 'rank' : unit.find(([, re]) => re.test(after))?.[0]
+    const previous = values.at(-1)
+    const gap = text.slice(previous?.end ?? match.index, match.index)
+    const item = { value: digits.replace(',', '.'), kind, end: match.index + digits.length }
+    // "from 20 to 30 minutes" and "30 минут вместо 20" both express two durations.
+    if (kind && previous && !previous.kind && /^ (?:to|до) $/iu.test(gap)) previous.kind = kind
+    if (!kind && previous?.kind && /^ [\p{L}%]+\.? (?:\(was |вместо )$/iu.test(gap)) {
+      item.kind = previous.kind
+    }
+    values.push(item)
+  }
+  for (const { value, kind } of values) yield [value, kind]
+}
+
+// Filter invented digits independently of the more specific balance and glossary checks.
+// An unrelated count in the same article cannot substantiate a duration, rank or raid size.
+export function supportedProse(text, source = '') {
+  if (typeof text !== 'string' || !complete(text)) return false
+  if (!/\d/.test(text)) return true
+  const evidence = [...numbers(source, true)]
+  for (const [amount, kind] of numbers(text, false)) {
+    if (!evidence.some(([value, type]) => amount === value && kind === type)) return false
+  }
+  return true
+}
+
+function key(text) {
+  return text.toLowerCase().replace(/ё/g, 'е').replace(/[«»”“"]/g, '').replace(/[.!]+$/u, '').trim()
+}
+
+export function distinctProse(lines, previous = []) {
+  const seen = new Set(previous.filter(Boolean).map(key))
+  return lines.map(cleanProse).filter(text => {
+    const normalized = key(text)
+    if (!normalized || seen.has(normalized)) return false
+    seen.add(normalized)
+    return true
+  })
+}

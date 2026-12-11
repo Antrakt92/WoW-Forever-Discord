@@ -1,5 +1,6 @@
 import { comparisonLine } from '../forever-patch-feed/comparisons.mjs'
-import { newsTransport } from '../forever-spell-icons/publisher.mjs'
+import { newsTransport, checkedNewsEdit, newsFingerprint } from '../forever-spell-icons/publisher.mjs'
+import { newsStatus } from '../forever-spell-icons/status.mjs'
 import { destinationVerified, discordBot, messageAuthor, publicationEndpoints } from '../forever-spell-icons/discord-bot.mjs'
 import { resolveEmojis } from '../forever-spell-icons/registry.mjs'
 import { abilityLine } from '../forever-spell-icons/ability-line.mjs'
@@ -165,6 +166,10 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
   const wanted = (id, item) => item.date >= cutoff && !excluded.has(id) && !withdrawn.has(id)
   const eligible = (id, item) => wanted(id, item) && item.date <= now
   let pruned = false
+  if (state.newsEdit?.until <= now) {
+    delete state.newsEdit
+    pruned = true
+  }
   for (const [id, item] of Object.entries(state.queue)) {
     // Leave uncertain sends available for explicit reconciliation after a cutoff change.
     if (!item.sending && !wanted(id, item)) {
@@ -246,7 +251,8 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
   if (!saved || pruned || repaired || restored || additions.length && space) await storage.put(key, state)
   const list = () => Object.entries(state.queue)
   const result = sent => ({ sent, queued: list().length, uncertain: list().filter(([, item]) => item.sending).length })
-  const activeSender = bot && now >= bot.from ? bot : undefined
+  let activeSender = bot && now >= bot.from ? bot : undefined
+  let fallback = false
   // A destination rejection is sender-specific. A 429 has no retryHook and
   // continues to pause both paths, including across sender changes.
   if (state.retryHook && (state.retryHook !== (activeSender?.id ?? hookId) || state.retryAt <= now)) {
@@ -275,6 +281,7 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
     delete state.verifiedHook
     delete state.verifiedGuild
     delete state.verifiedAt
+    delete state.fallbackFor
   }
   const verifyDestination = async sender => {
     const endpoints = publicationEndpoints(webhook, sender)
@@ -283,6 +290,13 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
       const response = await discord(fetcher, target, 'GET', undefined, endpoints.headers)
       const metadata = await response?.json().catch(() => undefined)
       if (response?.ok && matches(metadata)) return true
+      if (sender && sender === activeSender && target === sender.channelUrl && sender.verified &&
+          response?.status === 403 && metadata?.code === 50001 && env.DISCORD_WEBHOOK_FALLBACK === 'true' &&
+          !shouldRecover && !list().some(([, item]) => item.sending)) {
+        invalidateVerification()
+        await storage.put(key, state)
+        return false
+      }
       if (sender !== activeSender && response?.status !== 429) {
         deferLegacy(response?.status)
         await storage.put(key, state)
@@ -304,8 +318,8 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
       await verify(sender.identityUrl, identity => identity?.id === sender.id && identity.bot === true)
       sender.verified = true
     }
-    const verified = await verify(endpoints.target, metadata => destinationVerified(metadata, { bot: sender, channelId: channel, hookId }))
-    if (sender !== activeSender) return verified
+    const verified = await verify(endpoints.target, metadata => destinationVerified(metadata, { bot: sender, channelId: channel, hookId, guildId: fallback ? bot.guildId : undefined }))
+    if (!verified || sender !== activeSender) return verified
     const checkedAt = currentTime()
     if (!discordWebhookVerified(state, secret, channel, checkedAt, bot)) {
       const verifiedId = sender?.id ?? hookId
@@ -313,13 +327,22 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
       state.verifiedHook = verifiedId
       if (sender) state.verifiedGuild = sender.guildId
       else delete state.verifiedGuild
+      if (fallback) state.fallbackFor = { id: bot.id, guildId: bot.guildId }
+      else delete state.fallbackFor
       state.verifiedAt = checkedAt
       await storage.put(key, state)
       if (changed) console.log('Discord news ' + name + ' destination verified')
     }
     return true
   }
-  await verifyDestination(activeSender)
+  if (!await verifyDestination(activeSender)) {
+    // Definitive denial during read-only preflight, before any POST. Recheck the bot next cycle.
+    fallback = true
+    activeSender = undefined
+    if (state.legacyHook === hookId && state.legacyRetryAt > now) return result(0)
+    await verifyDestination(undefined)
+    console.warn('News bot lost channel access, verified fallback webhook')
+  }
   let deferredRetryId
   if (shouldRecover) {
     const { issue, retryId } = await reconcile(state, recovery, fetcher, webhook, hookId, channel, currentTime, bot)
@@ -336,10 +359,13 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
   for (const [index, [id, item]] of batch.entries()) {
     if (attempts >= 5) break
     if (!due([id, item])) continue
-    const sender = bot && item.date >= bot.from ? bot : undefined
+    const sender = activeSender && item.date >= activeSender.from ? activeSender : undefined
     const activeId = sender?.id ?? hookId
     const endpoints = publicationEndpoints(webhook, sender)
-    if ((index > 0 || shouldRecover || sender !== activeSender) && !await verifyDestination(sender)) continue
+    if ((index > 0 || shouldRecover || sender !== activeSender) && !await verifyDestination(sender)) {
+      if (sender === activeSender) break
+      continue
+    }
     attempts++
     const emojis = sender ? await resolveEmojis(env.NEWS_PUBLISHER ?? env.SPELL_EMOJIS, item.abilities?.map(ability => ability.texture)) : undefined
     const card = withNewsEmojis(structuredClone(item.card), item.abilities, emojis)
@@ -356,7 +382,8 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
       )
     const linkMatches = data?.embeds === undefined || data?.embeds?.[0]?.url === card.embeds[0].url
     if (response?.ok && linkMatches && confirmed(data, activeId, channel, sender)) {
-      state.receipts[id] = { messageId: data.id, at: currentTime() }
+      state.receipts[id] = { messageId: data.id, at: currentTime(), senderId: activeId,
+        ...(item.sourceHash && { sourceHash: item.sourceHash, cardHash: await newsFingerprint(card.embeds[0]) }) }
       delete state.queue[id]
       sent++
     } else if (PAYLOAD_ERRORS.has(response?.status) || DESTINATION_ERRORS.has(response?.status) || response?.status === 429) {
@@ -401,13 +428,15 @@ async function catalog(env, route, fields) {
   console.warn('Guild catalog unavailable', { route })
 }
 
-export async function syncNewsIndex(env, storage, published) {
+export async function syncNewsIndex(env, storage, published, blocked = false) {
   if (env.GUILD_CATALOG !== 'true') return
-  const receipts = (await storage.get('discord-news'))?.receipts ?? {}
+  const delivery = await storage.get('discord-news')
+  const receipts = delivery?.receipts ?? {}
+  blocked ||= Object.values(delivery?.queue ?? {}).some(item => item.payloadRejected || item.sending)
   const items = published.filter(a => SNOWFLAKE.test(receipts[a.id]?.messageId ?? ''))
     .map(({ title, date, id }) => ({ title, date, messageId: receipts[id].messageId }))
     .sort((a,b) => b.date - a.date).slice(0, 10)
-  await catalog(env, 'news', { items })
+  await catalog(env, 'news', { items, ...(blocked && { blocked: true }) })
 }
 
 export async function appendRelatedPatch(env, links, card) {
@@ -417,6 +446,147 @@ export async function appendRelatedPatch(env, links, card) {
   const embed = card.embeds[0]
   const description = [(embed.description ?? ''), '[Подробнее в «Патчи и баланс»](' + url + ')'].filter(Boolean).join('\n\n')
   if (description.length <= MAX_DESCRIPTION) embed.description = description
+}
+
+function editSender(env, delivery, owner, now) {
+  if (!owner) return
+  if (owner === env.DISCORD_BOT_ID) {
+    const bot = discordBot(env, delivery.channel)
+    if (bot && bot.from <= now) return { bot }
+    return
+  }
+  if (WEBHOOK.exec(env.DISCORD_NEWS_WEBHOOK ?? '')?.[1] !== owner ||
+      delivery.legacyHook === owner && delivery.legacyRetryAt > now) return
+  return { webhook: env.DISCORD_NEWS_WEBHOOK.replace('/api/webhooks/', '/api/v10/webhooks/') }
+}
+
+// Only receipt-backed articles can be edited. Older receipts require an explicit verified
+// baseline from an editorial repair. Choosing a sender by date would break fallback posts.
+export async function reviseNewsCard(storage, env, state, article, updated,
+  { now = Date.now(), fetcher = fetch, previousCard, senderId } = {}) {
+  const delivery = await storage.get('discord-news')
+  const channel = env.DISCORD_CHANNEL_ID
+  const receipt = delivery?.receipts?.[article.id]
+  const messageId = receipt?.messageId
+  if (!SNOWFLAKE.test(messageId ?? '') || delivery.channel !== channel || !SNOWFLAKE.test(channel ?? '') ||
+      article.id !== updated.id || article.date !== updated.date || delivery.retryAt > now ||
+      receipt.editRetry > now || delivery.queue?.[article.id]) return false
+  const owner = receipt.senderId ?? senderId ?? WEBHOOK.exec(env.DISCORD_NEWS_WEBHOOK ?? '')?.[1]
+  if (!owner || senderId && senderId !== owner) return false
+  const sender = editSender(env, delivery, owner, now)
+  if (!sender) return false
+  const { bot, webhook } = sender
+  const previousHash = receipt.cardHash ?? (previousCard && await newsFingerprint(previousCard.embeds[0]))
+  if (!previousHash) return false
+  const pending = delivery.newsEdit
+  let embed
+  if (pending?.id === article.id && pending.sourceHash === updated.sourceHash && pending.messageId === messageId &&
+      pending.previousHash === previousHash) {
+    embed = pending.embed
+    updated = pending.article
+  } else {
+    const icons = bot && await resolveEmojis(env.NEWS_PUBLISHER ?? env.SPELL_EMOJIS,
+      updated.abilities?.map(ability => ability.texture))
+    const card = withNewsEmojis(newsCard(updated), updated.abilities, icons)
+    await appendRelatedPatch(env, updated.sourceBlizzardLinks, card)
+    embed = card.embeds[0]
+  }
+  const hash = await newsFingerprint(embed)
+  const url = publicationEndpoints(webhook, bot).message(messageId)
+  // Persist the precise candidate before the network call. An uncertain reply can be verified
+  // without another translation, even if the model would have produced different wording.
+  delivery.newsEdit = { id: article.id, messageId, previousHash, sourceHash: updated.sourceHash,
+    article: updated, embed, until: now + 48 * ONE_HOUR }
+  receipt.editRetry = now + FIVE_MINUTES
+  await storage.put('discord-news', delivery)
+  const response = bot && env.NEWS_PUBLISHER
+    ? await discord(newsTransport(env.NEWS_PUBLISHER, fetcher), url, 'PATCH', { previousHash, embeds: [embed] })
+    : await checkedNewsEdit(fetcher, url, bot?.auth, { senderId: owner, channel, messageId,
+      bot: Boolean(bot), previousHash, embed }).catch(() => undefined)
+  const result = await response?.json().catch(() => undefined)
+  if (!response?.ok || result?.id !== messageId || result.hash !== hash) {
+    if (response?.status === 429) delivery.retryAt = receipt.editRetry = now + retryDelay(response, result)
+    else if ([400, 403, 404, 409].includes(response?.status)) {
+      receipt.editRetry = now + 48 * ONE_HOUR
+      delete delivery.newsEdit
+    }
+    await storage.put('discord-news', delivery)
+    console.warn('Published news revision not verified', { id: article.id, status: response?.status })
+    return false
+  }
+  delete delivery.newsEdit
+  delete receipt.editRetry
+  Object.assign(receipt, { senderId: owner, sourceHash: updated.sourceHash, cardHash: hash })
+  // Keep the new source hash and the revised RSS entry together across a Worker restart.
+  const commit = async tx => {
+    const current = await tx.get('news')
+    if (!current?.published.some(a => a.id === article.id && a.sourceHash === article.sourceHash)) return
+    current.published = current.published.map(a => a.id === article.id ? updated : a)
+    await tx.put('news', current)
+    await tx.put('discord-news', delivery)
+    return current.published
+  }
+  const published = storage.transaction ? await storage.transaction(commit) : await commit(storage)
+  if (!published) return false
+  state.published = published
+  console.log('Published news revision verified', { id: article.id })
+  return true
+}
+
+// Recheck at most one recent story on an idle cycle. The source must still contain the
+// full body. Feed expiry, conflicting copies and a formatter deployment are not revisions.
+export async function refreshPublishedNews(storage, env, state, sourceById,
+  { now, fetcher, sourceHash, getAbilities, translate }) {
+  const delivery = await storage.get('discord-news')
+  if (!delivery || delivery.channel !== env.DISCORD_CHANNEL_ID || delivery.retryAt > now ||
+      Object.keys(delivery.queue ?? {}).length) return
+  const pending = delivery.newsEdit
+  if (pending && (pending.until <= now || !sourceById.has(pending.id) ||
+      !state.published.some(a => a.id === pending.id && a.date >= now - 48 * ONE_HOUR))) {
+    delete delivery.newsEdit
+    await storage.put('discord-news', delivery)
+  }
+  const cutoff = Date.parse(env.DISCORD_PUBLISH_SINCE)
+  const excluded = new Set((env.DISCORD_EXISTING_IDS ?? '').split(',').map(id => id.trim()))
+  for (const article of state.published) {
+    const receipt = delivery.receipts[article.id]
+    const item = sourceById.get(article.id)
+    if (!receipt?.cardHash || receipt.sourceHash !== article.sourceHash || !article.sourceHash ||
+        !item?.body || item.date !== article.date || !(item.date >= cutoff && item.date <= now) ||
+        now - item.date > 48 * ONE_HOUR || excluded.has(article.id) || receipt.editRetry > now ||
+        delivery.newsEdit && delivery.newsEdit.id !== article.id ||
+        !editSender(env, delivery, receipt.senderId, now)) continue
+    const hash = await sourceHash(item)
+    if (hash === article.sourceHash) {
+      if (delivery.newsEdit?.id === item.id) {
+        delete delivery.newsEdit
+        await storage.put('discord-news', delivery)
+      }
+      continue
+    }
+    let updated = delivery.newsEdit?.sourceHash === hash ? delivery.newsEdit.article : undefined
+    if (!updated) {
+      const reviewed = await translate(item)
+      if (!reviewed) return
+      if (reviewed.error || reviewed.needsReview || !reviewed.translation?.description) {
+        receipt.editRetry = now + ONE_HOUR
+        await storage.put('discord-news', delivery)
+        return
+      }
+      let abilities = []
+      if (getAbilities) {
+        try { abilities = await getAbilities(item) } catch {
+          receipt.editRetry = now + ONE_HOUR
+          await storage.put('discord-news', delivery)
+          return
+        }
+      }
+      updated = { id: item.id, date: item.date, link: article.link, ...reviewed.translation, sourceHash: hash,
+        status: newsStatus(item), abilities, sourceBlizzardLinks: item.sourceBlizzardLinks,
+        image: item.image ?? article.image }
+    }
+    return reviseNewsCard(storage, env, state, article, updated, { now, fetcher })
+  }
 }
 
 // Approved editorial copy applies only to this published article and this translation defect.

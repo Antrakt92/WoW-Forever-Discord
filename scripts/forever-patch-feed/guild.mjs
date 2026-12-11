@@ -88,7 +88,8 @@ async function commandReply(store, env, data) {
   const news = await store.get('guild:news')
   if (command === 'статус') {
     const time = ms => ms ? '<t:' + Math.floor(ms / 1000) + ':R>' : 'нет данных'
-    return 'Последняя успешная проверка\nНовости — ' + time(news?.at) + '\nПатчи — ' + time(await store.get('guild:sync'))
+    return 'Последняя проверка\nНовости — ' + time(news?.at) +
+      (news?.blocked ? ' · есть проблемы с публикацией' : '') + '\nПатчи — ' + time(await store.get('guild:sync'))
   }
   if (command === 'новости') return display((news?.items ?? []).map(r => ({ ...r, url: link(env, env.DISCORD_NEWS_CHANNEL_ID, r.messageId) })))
   const patches = await current(store, env)
@@ -111,7 +112,8 @@ export async function guildRequest(request, env, store) {
     if (pathname === '/news' && Array.isArray(data.items) && data.items.length <= 10) {
       const items = data.items.filter(r => valid(r?.messageId) && Number.isFinite(r.date))
         .map(r => ({ title: clean(r.title), messageId: r.messageId, date: r.date })).sort(newest)
-      await store.put('guild:news', { items, at: Date.now() })
+      if (data.blocked !== undefined && typeof data.blocked !== 'boolean') return deny()
+      await store.put('guild:news', { items, at: Date.now(), blocked: data.blocked === true })
       return Response.json({ ok: true })
     }
   }
