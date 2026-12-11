@@ -1,8 +1,9 @@
+import { newsStatus } from '../forever-spell-icons/status.mjs'
 import { newsSettings } from '../forever-spell-icons/publisher.mjs'
 import { discordBot } from '../forever-spell-icons/discord-bot.mjs'
 import { identifiedNewsAbilities, newsClasses } from '../forever-spell-icons/news-match.mjs'
 import { spellbookLookup } from '../forever-spell-icons/spellbook-cache.mjs'
-import { articleImage, discordWebhookVerified, publishNews, readArchivedReceipt } from './discord.mjs'
+import { articleImage, discordWebhookVerified, publishNews, syncNewsIndex, readArchivedReceipt } from './discord.mjs'
 import { balanceEvidence, normalizePercentUnits } from './balance.mjs'
 import { activeHolds, holdHealth, reportOverdueHolds, updateHolds } from './holds.mjs'
 
@@ -71,6 +72,24 @@ function scalarText(raw) {
   return remainder.includes('<') ? '' : (text + decodeXml(remainder)).trim()
 }
 
+// Keep the exact URL for cross-feed matching, never derive a post from a headline or slug.
+function collectBlizzardLinks(raw, links) {
+  if (links.size >= 6 || !raw.includes('us.forums.blizzard.com')) return
+  const visible = raw.replace(/<!--[^]*?-->|<(script|style)\b[^>]*>[^]*?<\/\1\s*>/gi, ' ')
+    .replace(/<(?:[^<>"']|"[^"]*"|'[^']*')*>/g, tag => {
+      if (/^<a\s/i.test(tag)) {
+        for (const [, key, double, single, plain] of tag.matchAll(/\s([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)) {
+          if (key.toLowerCase() === 'href') return ' ' + (double ?? single ?? plain) + ' '
+        }
+      }
+      return ' '
+    })
+  for (const [, url] of visible.matchAll(/(?:^|[\s(]|\[url=)(https:\/\/us\.forums\.blizzard\.com\/en\/wow\/t\/(?:(?!\d+\/)[\w-]{1,200}\/)?[1-9]\d{0,15}(?:\/[1-9]\d{0,15})?\/?)(?=[.,;!]?(?:\s|$)|[)\]])/g)) {
+    links.add(url)
+    if (links.size >= 6) break
+  }
+}
+
 function readFields(xml) {
   const values = {}
   const links = new Set()
@@ -78,6 +97,7 @@ function readFields(xml) {
   const images = new Map()
   const contexts = new Set()
   const bodies = new Set()
+  const sourceBlizzardLinks = new Set()
   let start
   let conflicting = false
   const capture = (name, value) => {
@@ -93,13 +113,12 @@ function readFields(xml) {
       if (stack.pop() !== name) return { values, links, conflicting: true }
       if (stack.length) continue
       if (RSS_FIELDS.has(name)) capture(name, scalarText(xml.slice(start, token.index)))
-      if (name === 'description') {
-        const context = articleContext(scalarText(xml.slice(start, token.index)))
-        if (context) contexts.add(context)
-      }
-      if (name === 'content:encoded') {
-        const body = articleBody(scalarText(xml.slice(start, token.index)))
-        if (body) bodies.add(body)
+      if (name === 'description' || name === 'content:encoded') {
+        const raw = scalarText(xml.slice(start, token.index))
+        collectBlizzardLinks(raw, sourceBlizzardLinks)
+        const isSummary = name === 'description'
+        const text = isSummary ? articleContext(raw) : articleBody(raw)
+        if (text) (isSummary ? contexts : bodies).add(text)
       }
       continue
     }
@@ -120,7 +139,7 @@ function readFields(xml) {
   const image = images.get(ARTWORK_FIELDS.find(name => images.has(name)))
   const [context] = contexts
   const [body] = bodies
-  return { values, links, context, body, image,
+  return { values, links, context, body, image, sourceBlizzardLinks,
     conflicting: conflicting || stack.length !== 0 || contexts.size > 1 || bodies.size > 1 }
 }
 
@@ -181,7 +200,7 @@ export function parseSource(xml, latestAllowed = Infinity, {
   let sourceCount = 0
   let rejected = 0
   for (const body of itemBodies(xml)) {
-    const { values, links, context, body: text, image, conflicting } = readFields(body)
+    const { values, links, context, body: text, image, sourceBlizzardLinks, conflicting } = readFields(body)
     const { title = '', link = '', pubDate } = values
     const date = Date.parse(pubDate)
     const id = link.length <= 512 ? articleId(link) : undefined
@@ -200,8 +219,9 @@ export function parseSource(xml, latestAllowed = Infinity, {
       quarantined.add(id)
       rejected++
     } else {
+      const references = [...new Set([...(previous?.sourceBlizzardLinks ?? []), ...sourceBlizzardLinks])].slice(0, 6)
       entries.set(id, { id, title, link, date, ...(context && { context }), ...(text && { body: text }),
-        ...(image && { image }), ...previous })
+        ...(image && { image }), ...previous, ...(references.length && { sourceBlizzardLinks: references }) })
     }
   }
   if (!sourceCount) throw new Error('Unexpected Wowhead RSS item count')
@@ -374,7 +394,15 @@ function weeklySections(title, body) {
   if (mixed && selected.length) return selected.join('\n')
 }
 
-export async function translateArticle(ai, { title, context, body }) {
+class TranslationQualityError extends Error {}
+const FALLBACK_TITLE = 'Изменения баланса WoW Forever'
+const FALLBACK_DETAIL = 'Числа и условия изменений приведены в оригинале Wowhead.'
+
+export async function translateArticle(ai, item) {
+  return (await draftArticle(ai, item)).translation
+}
+
+async function draftArticle(ai, { title, context, body }, review = false) {
   const weekly = weeklySections(title, body)
   if (weekly) {
     title = 'WoW Weekly — WoW: Forever'
@@ -402,6 +430,8 @@ export async function translateArticle(ai, { title, context, body }) {
       {
         role: 'system',
         content: 'Write a natural Russian gaming news headline for experienced World of Warcraft players. ' +
+          (review ? 'Quality review: rewrite from scratch. Use clear Russian and check each number against its exact source sentence. ' +
+            'Keep all conditions. Skip uncertain details, never mix alphabets in a word. Return a headline and a distinct lead. ' : '') +
           'Cover WoW Forever only in multi-game roundups. Skip other game editions and unrelated store promotions. ' +
           'Use idiomatic Russian, agree adjectives with their nouns, and rewrite English word order, passive voice and puns where needed. ' +
           'Line 1: a standalone Russian headline up to 140 characters. ' +
@@ -454,9 +484,10 @@ export async function translateArticle(ai, { title, context, body }) {
     const [generatedHeadline, ...lines] = response.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
     const headlineSource = protectedTerms.some(([english]) => english.test(title)) ? title : source
     const derivedHeadline = liveShields ? 'В WoW Forever усилили щиты магов и жрецов' : facts.find(fact => fact.headline)?.headline
-    const headline = derivedHeadline ?? (safeTranslation(generatedHeadline) && supported(generatedHeadline, headlineSource)
-      ? generatedHeadline : generatedHeadline && !balance.supports(generatedHeadline) ? 'Изменения баланса WoW Forever' : undefined)
-    if (!headline) throw new Error('Invalid Russian headline')
+    const validHeadline = derivedHeadline || safeTranslation(generatedHeadline) && supported(generatedHeadline, headlineSource)
+    const headline = derivedHeadline ?? (validHeadline ? generatedHeadline :
+      generatedHeadline && !balance.supports(generatedHeadline) ? FALLBACK_TITLE : undefined)
+    if (!headline) throw new TranslationQualityError('Invalid Russian headline')
     const bullets = /^[-•]\s+/
     const lead = lines[0]
     const supportedDetail = (line, limit) => safeTranslation(line, limit) && supported(line) &&
@@ -465,20 +496,21 @@ export async function translateArticle(ai, { title, context, body }) {
     const points = rawPoints.flatMap(line => balance.known ? line.split(/;\s+/u) : [line])
       .filter(line => supportedDetail(line, 600) && line !== headline)
     const balanceRejected = [lead, ...rawPoints].some(line => line && !balance.supports(line))
-    const description = liveShields ? 'Правки уже действуют на игровых серверах.' :
+    const verifiedLead = liveShields ? 'Правки уже действуют на игровых серверах.' :
       supportedDetail(lead, 300) && !bullets.test(lead) && lead !== headline ? lead :
-      points.find(point => point.length <= 300) ?? facts[0]?.text ?? rollout ??
-        (balanceRejected ? 'Числа и условия изменений приведены в оригинале Wowhead.' : undefined)
-    if (!description && !points.length) throw new Error('Missing Russian news digest')
-    return { title: headline, ...(description && { description }),
-      highlights: [...new Set([...(rollout ? [rollout] : []), ...facts.map(fact => fact.text), ...points])]
-        .filter(point => point !== description) }
+      points.find(point => point.length <= 300) ?? facts[0]?.text ?? rollout
+    const description = verifiedLead ?? (balanceRejected ? FALLBACK_DETAIL : undefined)
+    if (!description && !points.length) throw new TranslationQualityError('Missing Russian news digest')
+    const highlights = [...new Set([...(rollout ? [rollout] : []), ...facts.map(fact => fact.text), ...points])]
+      .filter(point => point !== description)
+    return { translation: { title: headline, ...(description && { description }), highlights },
+      needsReview: !validHeadline || !verifiedLead && balanceRejected }
   }
   const [headline, summary, ...extra] = context ? response.split(/\r?\n/) : [response]
-  if (!safeTranslation(headline) || !supported(headline)) throw new Error('Invalid Russian headline')
+  if (!safeTranslation(headline) || !supported(headline)) throw new TranslationQualityError('Invalid Russian headline')
   const description = summary?.trim()
-  return { title: headline, ...(!extra.length && safeTranslation(description, 300) && supported(description) &&
-    description !== headline && { description }) }
+  return { translation: { title: headline, ...(!extra.length && safeTranslation(description, 300) && supported(description) &&
+    description !== headline && { description }) } }
 }
 
 function discordEligibility(publishSince, existingIds) {
@@ -495,6 +527,20 @@ async function sourceHash({ title, link, date, context, body }) {
 }
 
 class NewsSourceError extends Error {}
+
+async function translateWithReview(ai, item, reserve) {
+  const draft = await draftArticle(ai, item).catch(error => ({ error }))
+  // Recheck failed validation or a generic digest, never an upstream outage. A reservation
+  // write failure must stop the cycle rather than behaving like a translation failure.
+  if (!item.body || !(draft.error instanceof TranslationQualityError || draft.needsReview) ||
+      !await reserve()) return draft
+  try {
+    const revised = await draftArticle(ai, item, true)
+    return draft.translation && revised.needsReview ? draft : revised
+  } catch (error) {
+    return draft.translation ? draft : { error }
+  }
+}
 
 export async function refresh(storage, ai, startAt, transport = fetch, now = Date.now(), clock = Date.now,
   { discordPublishSince, discordExistingIds, getAbilities } = {}) {
@@ -674,17 +720,14 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
   if (sourceError) throw sourceError
   let translated = 0
   let attempted = 0
-  for (const item of queue) {
-    if (attempted >= MAX_PER_CHECK) break
-    // A replacement for a tracked article may need staging even when new deliveries are paused.
-    if (!ready(item) || item.awaitingCapacity ||
-        eligibleForDiscord?.(item) && !hasExistingSlot(item) && state.discordPrepared.length >= MAX_DISCORD_PREPARED) continue
+  const reserve = async () => {
+    if (attempted >= MAX_PER_CHECK) return false
     const attemptDay = utcDay(currentTime())
     if (attemptDay !== state.day) {
       state.day = attemptDay
       state.attempts = 0
     }
-    if (state.attempts >= MAX_PER_DAY) break
+    if (state.attempts >= MAX_PER_DAY) return false
     // Include each attempt before invoking the provider, so crashes cannot bypass the cap.
     attempted++
     state.attempts++
@@ -695,8 +738,17 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
       state.attempts = 1
       await storage.put('news', state)
     }
+    return true
+  }
+  for (const item of queue) {
+    // A replacement for a tracked article may need staging even when new deliveries are paused.
+    if (!ready(item) || item.awaitingCapacity ||
+        eligibleForDiscord?.(item) && !hasExistingSlot(item) && state.discordPrepared.length >= MAX_DISCORD_PREPARED) continue
+    if (!await reserve()) break
+    const reviewed = await translateWithReview(ai, item, reserve)
     try {
-      const translation = await translateArticle(ai, item)
+      if (reviewed.error) throw reviewed.error
+      const { translation } = reviewed
       const hash = eligibleForDiscord?.(item) ? corrections.get(item.id) ?? await sourceHash(item) : undefined
       let abilities = []
       if (hash && getAbilities) {
@@ -706,7 +758,10 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
           console.warn('Ability lookup unavailable for Wowhead news', { id: item.id })
         }
       }
+      const status = newsStatus(item)
       const published = { id: item.id, date: item.date, link: RUSSIAN_NEWS + '/' + item.id,
+        ...(status && { status }),
+        ...(item.sourceBlizzardLinks?.length && { sourceBlizzardLinks: item.sourceBlizzardLinks }),
         ...translation, ...(item.image && { image: item.image }), ...(hash && { sourceHash: hash }), ...(abilities.length && { abilities }) }
       state.queue = state.queue.filter(entry => entry.id !== item.id)
       state.published = [published, ...state.published.filter(entry => entry.id !== item.id)].slice(0, MAX_ITEMS)
@@ -809,6 +864,7 @@ export async function runNewsCycle(storage, env, transport = fetch, now = Date.n
     }
   }
   if (cycle.error) throw cycle.error
+  if (delivery) await syncNewsIndex(env, storage, saved?.published ?? []).catch(() => console.warn('News index unavailable'))
   return delivery ? { ...cycle.result, discord: delivery } : cycle.result
 }
 

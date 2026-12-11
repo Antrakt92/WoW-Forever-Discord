@@ -1,0 +1,17 @@
+name = "example-forever-interactions"
+main = "worker.mjs"
+compatibility_date = "2026-10-01"
+workers_dev = false
+preview_urls = false
+
+[vars]
+DISCORD_GUILD_ID = "900000000000000001"
+DISCORD_BOT_ID = "900000000000000010"
+DISCORD_PUBLIC_KEY = ""
+DISCORD_CHANNEL_IDS = ""
+DISCORD_OFFICER_ROLE_IDS = ""
+DISCORD_ALERT_CHANNEL_ID = "900000000000000004"
+
+[[services]]
+binding = "PUBLISHER"
+service = "example-forever-patches"

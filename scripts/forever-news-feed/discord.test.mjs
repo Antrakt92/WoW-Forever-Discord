@@ -298,7 +298,7 @@ test('a stated two-wave rollout retains its date even when the summary omits it'
   const { published } = await storage.get('news')
   const card = newsCard(published[0]).embeds[0].description
   assert.match(card, /• Правки выходят в два этапа: часть в день анонса, часть 7 декабря\./)
-  assert.match(card, /с 33% до 80%/)
+  assert.match(card, /33% → \*\*80%\*\* \(\+142,42%\)/)
 })
 
 test('one exceptionally long card keeps complete bullets within the Discord limit', () => {

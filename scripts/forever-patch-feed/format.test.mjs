@@ -511,3 +511,24 @@ test('Russian punctuation, narrow spaces, and typographical signs render as text
   const parsed = article('<section data-class="mage"><h3>Маг</h3><ul><li>&laquo;Огонь&raquo; &mdash; &minus;15&thinsp;%, 1&ndash;2&nbsp;сек. &times; 3&hellip;</li></ul></section>')
   assert.equal(parsed.sections[0].lines[0], '«Огонь» — −15%, 1–2 сек. × 3…')
 })
+
+test('a singular client snapshot keeps the status and individual rank changes inside Discord limits', () => {
+  const snapshot = article(`<p>Хотфикс к клиенту от 9 декабря, впервые замеченный в копии хотфиксов игровых миров, которую Raidbots сделал в 17:37 UTC 11 декабря.</p>
+    <section data-class="mage"><h3>Маг</h3><ul><li>Ледяная преграда: Поглощает больше урона на рангах 1–3: 591 ед. вместо 493 на 1-м ранге и 838 вместо 762 на 3-м. 4-й ранг без изменений.</li></ul></section>`)
+  assert.equal(snapshot.provenance, 'game-data')
+  const mage = snapshot.sections.find(s => s.key === 'mage')
+  mage.lines = Array(30).fill(mage.lines[0])
+  for (const limit of [Infinity, 6500]) {
+    const payloads = formatPatch(entry, snapshot, limit, true)
+    assert.match(payloads[0].embeds[0].description, /^⚪ Данные игры · срок не подтверждён/u)
+    for (const payload of payloads) {
+      assert.ok(payload.embeds.length <= 10)
+      assert.ok(Buffer.byteLength(JSON.stringify(payload)) <= limit)
+      assert.ok(payload.embeds.every(e => (e.description?.length ?? 0) <= 4096))
+    }
+    const text = payloads.flatMap(p => p.embeds.map(e => e.description)).join('\n')
+    assert.equal(text.split('🟢 Ранг 1 — 493 → **591** ед. (+19,88%)').length - 1, 30)
+    assert.equal(text.split('4-й ранг без изменений.').length - 1, 30)
+    assert.doesNotMatch(text, /Ранг 2/u)
+  }
+})

@@ -1,3 +1,4 @@
+import { comparisonLine } from '../forever-patch-feed/comparisons.mjs'
 import { newsTransport } from '../forever-spell-icons/publisher.mjs'
 import { destinationVerified, discordBot, messageAuthor, publicationEndpoints } from '../forever-spell-icons/discord-bot.mjs'
 import { resolveEmojis } from '../forever-spell-icons/registry.mjs'
@@ -34,11 +35,13 @@ export function articleImage(url) {
 export function newsCard(article) {
   if (!/^\d{1,16}$/.test(article.id)) throw new Error('Invalid Wowhead article ID')
   const literal = text => text.replace(/[\\*_~|]/g, '\\$&')
+  const format = text => article.status ? comparisonLine(text, literal, 'news') : literal(text)
   const lead = article.description
   const points = (article.highlights ?? []).filter(point => point !== lead)
   const lines = [
-    ...(lead ? [literal(lead), ...(points.length ? [''] : [])] : []),
-    ...points.map(point => '• ' + literal(point)),
+    ...(article.status ? ['**' + article.status + '**', ''] : []),
+    ...(lead ? [format(lead), ...(points.length ? [''] : [])] : []),
+    ...points.map(point => '• ' + format(point)),
   ]
   let description = lines.join('\n')
   if (description.length > MAX_DESCRIPTION) {
@@ -188,6 +191,7 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
   const space = Math.max(0, 120 - Object.keys(state.queue).length)
   for (const article of additions.slice(0, space)) {
     state.queue[article.id] = { date: article.date, card: newsCard(article),
+      links: article.sourceBlizzardLinks ?? [],
       ...(article.abilities?.length && { abilities: article.abilities }),
       ...(article.sourceHash && { sourceHash: article.sourceHash }) }
   }
@@ -200,6 +204,7 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
     if (!revision && !repair) continue
     const card = newsCard(article)
     if (revision) {
+      queued.links = article.sourceBlizzardLinks ?? []
       queued.sourceHash = article.sourceHash
       queued.date = article.date
       repaired = true
@@ -337,7 +342,8 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
     if ((index > 0 || shouldRecover || sender !== activeSender) && !await verifyDestination(sender)) continue
     attempts++
     const emojis = sender ? await resolveEmojis(env.NEWS_PUBLISHER ?? env.SPELL_EMOJIS, item.abilities?.map(ability => ability.texture)) : undefined
-    const card = withNewsEmojis(item.card, item.abilities, emojis)
+    const card = withNewsEmojis(structuredClone(item.card), item.abilities, emojis)
+    await appendRelatedPatch(env, item.links, card)
     item.sending = true
     item.sendingHook = activeId
     await storage.put(key, state)
@@ -381,4 +387,34 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
     if (response?.status === 429 || sender === activeSender && DESTINATION_ERRORS.has(response?.status)) break
   }
   return result(sent)
+}
+
+async function catalog(env, route, fields) {
+  if (env.GUILD_CATALOG !== 'true' || !env.NEWS_PUBLISHER) return
+  try {
+    const response = await env.NEWS_PUBLISHER.fetch('https://guild.internal/' + route, {
+      method: 'POST', signal: AbortSignal.timeout(1500),
+      body: JSON.stringify({ channelId: env.DISCORD_CHANNEL_ID, ...fields }),
+    })
+    if (response.ok) return await response.json()
+  } catch { /* Optional context must never block the feed. */ }
+  console.warn('Guild catalog unavailable', { route })
+}
+
+export async function syncNewsIndex(env, storage, published) {
+  if (env.GUILD_CATALOG !== 'true') return
+  const receipts = (await storage.get('discord-news'))?.receipts ?? {}
+  const items = published.filter(a => SNOWFLAKE.test(receipts[a.id]?.messageId ?? ''))
+    .map(({ title, date, id }) => ({ title, date, messageId: receipts[id].messageId }))
+    .sort((a,b) => b.date - a.date).slice(0, 10)
+  await catalog(env, 'news', { items })
+}
+
+export async function appendRelatedPatch(env, links, card) {
+  if (!links?.length) return
+  const { url } = await catalog(env, 'links', { links }) ?? {}
+  if (!/^https:\/\/discord\.com\/channels\/\d{17,20}\/\d{17,20}\/\d{17,20}$/.test(url ?? '')) return
+  const embed = card.embeds[0]
+  const description = [(embed.description ?? ''), '[Подробнее в «Патчи и баланс»](' + url + ')'].filter(Boolean).join('\n\n')
+  if (description.length <= MAX_DESCRIPTION) embed.description = description
 }

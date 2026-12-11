@@ -1721,3 +1721,11 @@ test('a failed recovery check cannot cache the ETag of a skipped legacy edit', a
   assert.equal(await sync(config, store, transport, week + 3), 0)
   assert.equal(edits.length, 1)
 })
+
+test('a Discord cooldown cannot mark the catalog as successfully synchronized', async () => {
+  const worker = harness()
+  worker.data.set('discordRetry:' + webhookId, week + 60000)
+  const config = { DISCORD_GUILD_ID: '900000000000000001', DISCORD_CHANNEL_ID: '900000000000000005', GUILD_CATALOG: 'true' }
+  assert.equal(await worker.monitored(config), 0)
+  assert.equal(worker.data.has('guild:sync'), false)
+})

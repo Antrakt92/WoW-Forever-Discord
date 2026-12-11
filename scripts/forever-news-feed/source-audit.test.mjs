@@ -588,3 +588,136 @@ test('corrects the title and lead for a confirmed live shield buff without guess
     { title, body: body.replace('are now', 'will be') })
   assert.equal(future.description, 'Правки ожидаются завтра.')
 })
+
+test('reserves one targeted rewrite for a broken digest and never retries a valid digest or provider outage immediately', async () => {
+  for (const [kind, expected] of [['broken', 2], ['valid', 1], ['outage', 1]]) {
+    const storage = store()
+    const prompts = []
+    const ai = { run: async (_model, input) => {
+      prompts.push(input.messages)
+      assert.equal((await storage.get('news')).attempts, prompts.length)
+      if (kind === 'outage') throw new Error('unavailable')
+      if (kind === 'broken' && prompts.length === 1) return { response: 'Нoвости игры\nПропущенные детaли' }
+      return { response: 'Подробности рейда в Забытом Городе\nДля входа нужен амулет.' }
+    } }
+    const input = rss(item(1, body('The raid requires an amulet.')))
+    const result = await refresh(storage, ai, cutoff, async () => new Response(input), now, () => 0)
+    assert.equal(prompts.length, expected)
+    assert.equal(result.translated, kind === 'outage' ? 0 : 1)
+    if (expected === 2) {
+      assert.notEqual(prompts[1][0].content, prompts[0][0].content)
+      assert.equal(prompts[1][1].content, prompts[0][1].content)
+    }
+  }
+})
+
+test('quality review respects daily and per-cycle caps, preserving verified fallback on rejection', async () => {
+  for (const used of [0, 39]) {
+    const storage = store()
+    await storage.put('news', { queue: [], published: [], attempts: used, day: '2026-12-04' })
+    let calls = 0
+    const ai = { run: async () => {
+      calls++
+      if (calls % 2 === 0) throw new Error('retry unavailable')
+      return { response: 'Урон Frost Breath повышен на 10%.\nУрон Frost Breath повышен на 10%.' }
+    } }
+    const input = rss(...Array.from({ length: 6 }, (_, index) => item(index + 1, body('Frost Breath damage reduced by 10%.'))))
+    const result = await refresh(storage, ai, cutoff, async () => new Response(input), now, () => 0)
+    const saved = await storage.get('news')
+    assert.equal(calls, used ? 1 : 5)
+    assert.equal(saved.attempts, used + calls)
+    assert.equal(result.translated, used ? 1 : 3)
+    for (const entry of saved.published) {
+      assert.equal(entry.title, 'Изменения баланса WoW Forever')
+      assert.doesNotMatch(JSON.stringify(entry), /повышен/)
+    }
+  }
+})
+
+test('extracts only explicit official forum topics and posts, keeping at most six distinct original links', async () => {
+  const root = 'https://us.forums.blizzard.com/en/wow/t/'
+  const post = root + 'hotfixes/1234/5'
+  const topics = Array.from({ length: 7 }, (_, index) => root + (index + 10))
+  const markup = '<!-- <a href="' + root + '55">hidden</a> -->' +
+    '<script>"' + root + '66"</script><img src="' + root + '77">' +
+    '<a data-href="' + root + '11" href="' + post + '">Blue post</a> ' +
+    'https://us.forums.blizzard.com.example.org/en/wow/t/1234/5 ' +
+    root + '1234/6?unexpected=true ' + root + '1234/7/8 ' + post + ' ' + topics.join(' ')
+  const input = rss(item(1, body(markup)))
+  const expected = [post, ...topics.slice(0, 5)]
+  assert.deepEqual(parseSource(input)[0].sourceBlizzardLinks, expected)
+  const storage = store()
+  await refresh(storage, { run: async () => ({ response: 'Изменения рейдов\nОбновили список рейдовых правок.' }) },
+    cutoff, async () => new Response(input), now, () => 0, { discordPublishSince: cutoff })
+  const saved = await storage.get('news')
+  assert.deepEqual(saved.discordPrepared[0].sourceBlizzardLinks, expected)
+  assert.deepEqual(saved.published[0].sourceBlizzardLinks, expected)
+})
+
+test('persists rollout status from source and leaves historical delivery hashes alone when only forum URLs change', async () => {
+  const storage = store()
+  let calls = 0
+  const ai = { run: async () => {
+    calls++
+    return { response: 'Плановые изменения подземелий\nИсправили механику боя с боссом.' }
+  } }
+  const check = (post, time) => refresh(storage, ai, cutoff, async () => new Response(rss(item(1,
+    body('These hotfixes are now live. <a href="https://us.forums.blizzard.com/en/wow/t/1234/' + post + '">Blue post</a>')))),
+    time, () => 0, { discordPublishSince: cutoff })
+  await check('5', now)
+  const saved = await storage.get('news')
+  assert.match(saved.published[0].status, /Уже в игре/)
+  assert.equal(saved.discordPrepared[0].status, saved.published[0].status)
+  await check('6', now + 300000)
+  assert.equal(calls, 1)
+  assert.equal((await storage.get('news')).published[0].sourceHash, saved.published[0].sourceHash)
+})
+
+test('ignores a fake href inside another attribute and still reads the actual forum target', () => {
+  const root = 'https://us.forums.blizzard.com/en/wow/t/'
+  const raw = '<a title="hint href=\'' + root + '55\'" href="' + root + '56">Post</a>'
+  assert.deepEqual(parseSource(rss(item(1, body(raw))))[0].sourceBlizzardLinks, [root + '56'])
+})
+
+test('literal generic headline from a valid provider response needs no second call', async () => {
+  const storage = store()
+  let calls = 0
+  await refresh(storage, { run: async () => {
+    calls++
+    return { response: 'Изменения баланса WoW Forever\nУрон Frost Breath снижен на 10%.' }
+  } }, cutoff, async () => new Response(rss(item(1, body('Frost Breath damage reduced by 10%.')))), now, () => 0)
+  assert.equal(calls, 1)
+})
+
+test('a failed second reservation stops the cycle before attempting a rewrite', async () => {
+  const storage = store()
+  const put = storage.put.bind(storage)
+  storage.put = async (key, state) => {
+    if (key === 'news' && state.attempts === 2) throw new Error('cannot save reservation')
+    await put(key, state)
+  }
+  let calls = 0
+  const ai = { run: async () => { calls++; return { response: 'English text' } } }
+  await assert.rejects(refresh(storage, ai, cutoff, async () => new Response(rss(item(1, body('Raid details.')))),
+    now, () => 0), /cannot save reservation/)
+  assert.equal(calls, 1)
+  assert.equal((await storage.get('news')).queue.length, 1)
+})
+
+test('the rewrite receives the original terms and must pass the same numerical condition checks', async () => {
+  const storage = store()
+  const prompts = []
+  const ai = { run: async (_model, input) => {
+    prompts.push(input.messages)
+    return { response: prompts.length === 1 ? 'Урон Чародейского выстрела повышен на 30%.\nНастроили урон охотников.' :
+      'Исправления для охотников\nУрон Чародейского выстрела снижен на 30%.\n' +
+      '- Урон Чародейского выстрела снижен на 30% только в PvP.\n- Урон Чародейского выстрела снижен на 70%.' }
+  } }
+  await refresh(storage, ai, cutoff, async () => new Response(rss(item(1, body('Arcane Shot damage reduced by 30%.')))), now, () => 0)
+  assert.equal(prompts.length, 2)
+  assert.match(prompts[1][0].content, /Arcane Shot = Чародейский выстрел/)
+  const [article] = (await storage.get('news')).published
+  assert.equal(article.title, 'Исправления для охотников')
+  assert.equal(article.description, 'Урон Чародейского выстрела снижен на 30%.')
+  assert.deepEqual(article.highlights, [])
+})

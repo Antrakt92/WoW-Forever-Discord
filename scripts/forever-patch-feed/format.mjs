@@ -1,3 +1,5 @@
+import { patchStatus } from '../forever-spell-icons/status.mjs'
+import { comparisonLine } from './comparisons.mjs'
 import { validTexture } from '../forever-spell-icons/spellbook.mjs'
 import { abilityLine } from '../forever-spell-icons/ability-line.mjs'
 
@@ -443,7 +445,7 @@ export function readArticle(html) {
             }
           }
         }
-        if (!fromData && /^Хотфиксы к клиенту .*в копии хотфиксов игровых миров, которую Raidbots сделал /iu.test(line)) {
+        if (!fromData && /^Хотфиксы? к клиенту .*в копии хотфиксов игровых миров, которую Raidbots сделал /iu.test(line)) {
           snapshot = true
         }
         if (line && !blizzardPreamble.test(line) &&
@@ -566,18 +568,19 @@ function bulletText(line, showSpellIcons) {
   return formatted + markdown(line.slice(offset))
 }
 
-function bullets(lines, showSpellIcons, abilities, emojis) {
-  return lines.map(line => '• ' + (emojis
-    ? abilityLine(line, abilities, emojis, markdown)
-    : bulletText(line, showSpellIcons))).join('\n')
+function bullets(section, showSpellIcons, abilities, emojis) {
+  const render = line => emojis ? abilityLine(line, abilities, emojis, markdown) : bulletText(line, showSpellIcons)
+  return section.lines.map(line => '• ' + comparisonLine(line, render, section.key)).join('\n')
 }
 
 function size(embed) {
   return (embed.title?.length ?? 0) + (embed.description?.length ?? 0) + (embed.author?.name.length ?? 0)
 }
 
-export function formatPatch(entry, { sections, official, provenance, abilities }, byteLimit = Infinity,
+export function formatPatch(entry, article, byteLimit = Infinity,
   showSpellIcons = false, emojis) {
+  const { sections, official, provenance, abilities } = article
+  const status = patchStatus(entry, article)
   const descriptionLimit = Number.isFinite(byteLimit) ? 1550 : 3900
   const entryTitle = entry.title.replace(/,\s+(?=\d)/, ' ').replace(/\s+\d{4}\s+г\.$/u, '')
   const directBlizzard = Boolean(officialLink(entry.link))
@@ -589,7 +592,7 @@ export function formatPatch(entry, { sections, official, provenance, abilities }
   const embeds = [header]
   const general = []
   for (const section of sections) {
-    const description = bullets(section.lines, showSpellIcons,
+    const description = bullets(section, showSpellIcons,
       abilities?.filter(({ id }) => id.startsWith(section.key + '-')), emojis)
     if (!section.icon) {
       general.push(`**${shorten(markdown(section.title), 256)}**\n${description}`)
@@ -618,8 +621,9 @@ export function formatPatch(entry, { sections, official, provenance, abilities }
   const sourceLine = headerSources.join(' · ')
   const summary = general.filter(group => /^\*\*(?:Классы|Игрок против игрока|Обновление)\*\*/u.test(group))
   const intro = summary.join('\n\n').replace('**Игрок против игрока**', '**PvP**')
-  const fitsIntro = intro && intro.length <= 1350 && intro.length + sourceLine.length + 2 <= descriptionLimit
-  const headerText = [fitsIntro ? intro : '', sourceLine].filter(Boolean).join('\n\n')
+  const headerWith = text => [status, text, sourceLine].filter(Boolean).join('\n\n')
+  const fitsIntro = intro && intro.length <= 1350 && headerWith(intro).length <= descriptionLimit
+  const headerText = headerWith(fitsIntro ? intro : '')
   if (headerText) header.description = headerText
   const rest = fitsIntro ? general.filter(group => !summary.includes(group)) : general
   const descriptions = splitDescription(rest.join('\n\n'), descriptionLimit)

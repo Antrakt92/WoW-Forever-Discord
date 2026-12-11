@@ -1,3 +1,4 @@
+import { afterSync, guildRequest, indexPatch, probeBot, subscriptionSweep } from './guild.mjs'
 import { publishRequest } from '../forever-spell-icons/publisher.mjs'
 import { findNamedAbilities } from '../forever-spell-icons/ability-line.mjs'
 import { spellbookLookup } from '../forever-spell-icons/spellbook-cache.mjs'
@@ -9,7 +10,7 @@ import { clearPending, PENDING_ALERT, reportHealth, savePending } from './alerts
 import { isOfficialGuid, mechanicsCovered, officialPostKey, readOfficialHotfixes } from './official.mjs'
 
 const RECHECK_AGE = 14 * 24 * 60 * 60 * 1000
-const FORMAT_VERSION = 7
+const FORMAT_VERSION = 8
 const DELIVERY_RETRY_VERSION = 7
 const REQUEST_TIMEOUT = 20_000
 const MAX_REQUESTS = 40
@@ -761,6 +762,7 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
           await store.put(key, record)
         }
         if (record.editorialSourceHash === editorialSourceHash) {
+          await indexPatch(store, env, entry, article)
           continue
         }
       }
@@ -781,6 +783,7 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
         const payloads = formatPatch(entry, withAbilities, COMPACT_MESSAGE_BYTES, showSpellIcons, emojis)
         if (await publish(record, article, payloads, store, webhook, owner, legacy, fetcher)) updates++
       }
+      await indexPatch(store, env, entry, article)
       if (!useSnapshot && env.BLIZZARD_PUBLISH_SINCE) await recordOfficialCoverage(store, entry, article)
       if (editorialSourceHash && (await store.get('patch:' + entry.guid))?.hash) {
         record.editorialSourceHash = editorialSourceHash
@@ -934,6 +937,7 @@ async function deliverOfficial(store, webhook, destination, legacy, fetcher, now
       }
       const current = await store.get(key)
       if (current?.hash && !current.retired && !current.tombstone) {
+        await indexPatch(store, env, entry, article)
         await recordOfficialMechanics(store, entry, entry.guid, evidence)
         const revision = record.revision ?? await fingerprint(entry)
         if (current.officialRevision !== revision) await store.put(key, { ...current, officialRevision: revision })
@@ -1134,6 +1138,8 @@ export async function syncWithAlerts(env, store, transport = (url, options) => f
     }
   }
   if (failure) throw failure
+  await probeBot(store, env, transport).catch(() => console.warn('Bot preflight unavailable'))
+  if (!signals.blocked && !signals.deferred && !signals.unavailableSender) await afterSync(store, env, now)
   return updated
 }
 
@@ -1143,7 +1149,12 @@ export class PatchFeed {
     this.env = env
   }
 
-  async fetch() {
+  async alarm() {
+    await subscriptionSweep(this.store, this.env)
+  }
+
+  async fetch(request) {
+    if (request && new URL(request.url).origin === 'https://guild.internal') return guildRequest(request, this.env, this.store)
     if (!this.running) {
       this.running = syncWithAlerts(this.env, this.store).finally(() => { this.running = null })
     }
@@ -1153,6 +1164,9 @@ export class PatchFeed {
 
 export default {
   fetch(request, env) {
+    if (new URL(request.url).origin === 'https://guild.internal' && env.GUILD_CATALOG === 'true') {
+      return env.PATCH_FEED.get(env.PATCH_FEED.idFromName(env.STATE_KEY || 'foreverchanges-ru')).fetch(request)
+    }
     if (new URL(request.url).origin === 'https://publisher.internal') return publishRequest(request, env)
     const registry = emojiRegistry(env)
     if (!registry) return new Response(null, { status: 404 })
