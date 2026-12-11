@@ -85,7 +85,12 @@ export async function publishRequest(request, env, transport = fetch) {
   if (pathname === '/users/@me') return Response.json({ id: data?.id, bot: data?.bot })
   if (pathname === channelPath) return Response.json({ id: data?.id, guild_id: data?.guild_id, type: data?.type })
   if (data?.author?.id !== application || data?.author?.bot !== true || data.webhook_id ||
-      data.channel_id !== newsChannel) return Response.json({}, { status: 502 })
+      data.channel_id !== newsChannel) {
+    // Preserve the halt signal without forwarding unrelated Discord identifiers.
+    const wrongDestination = Boolean(data?.webhook_id || data?.author?.id && data.author.id !== application ||
+      data?.channel_id && data.channel_id !== newsChannel)
+    return Response.json({ wrongDestination }, { status: 502 })
+  }
   return Response.json({ id: data.id, author: { id: application, bot: true }, channel_id: newsChannel,
     embeds: [{ url: data.embeds?.[0]?.url }] })
 }

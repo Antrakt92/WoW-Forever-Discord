@@ -98,3 +98,24 @@ test('moving the cutover ahead preserves recovery reads and prevents new bot pos
   const post = await publishRequest(new Request(url, { method: 'POST' }), env, () => assert.fail('Unexpected post'))
   assert.equal(post.status, 403)
 })
+
+test('a mismatched bot receipt stops a batch across the private service boundary', async () => {
+  const store = storage()
+  let posts = 0
+  const discord = async url => {
+    if (url.endsWith('/users/@me')) return Response.json({ id: application, bot: true })
+    if (url.endsWith('/channels/' + newsChannel)) return Response.json({ id: newsChannel, guild_id: guild, type: 0 })
+    posts++
+    return Response.json({ id: '123456789012345679', author: { id: application, bot: true }, channel_id: patchChannel })
+  }
+  const binding = { fetch: (url, opts) => publishRequest(new Request(url, opts), privateEnv, discord) }
+  const env = await newsSettings({ NEWS_PUBLISHER: binding, DISCORD_CHANNEL_ID: newsChannel, DISCORD_PUBLISH_SINCE: from,
+    DISCORD_NEWS_WEBHOOK: 'https://discord.com/api/webhooks/123456789012345678/fixture' }, store, true)
+  const stories = ['384196', '384197'].map(id => ({ id, title: 'Щиты', date: Date.now() - 10 }))
+  await assert.rejects(publishNews(store, env, stories), /different channel/)
+  assert.equal(posts, 1)
+  const state = await store.get('discord-news')
+  assert.equal(state.verifiedHook, undefined)
+  assert.equal(state.queue['384196'].sending, true)
+  assert.equal(state.queue['384197'].sending, undefined)
+})

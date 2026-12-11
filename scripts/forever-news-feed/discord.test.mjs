@@ -785,3 +785,93 @@ test('bot recovery checks the sending identity and adopts only its own matching 
   assert.equal(sends, 1)
   assert.equal((await storage.get('discord-news')).receipts['384084'].messageId, message)
 })
+
+test('a different article link or lossy numeric Discord ID cannot count as a receipt', async () => {
+  for (const extra of [{ embeds: newsCard(article('2')).embeds }, { id: Number(message) }]) {
+    const storage = store()
+    const transport = async (_url, options) => options.method === 'GET' ? metadata() : confirmed(extra)
+    const result = await publishNews(storage, env, [article('1')], transport, now)
+    assert.equal(result.uncertain, 1)
+    assert.equal(result.sent, 0)
+    assert.equal((await storage.get('discord-news')).receipts['1'], undefined)
+    assert.equal((await publishNews(storage, env, [article('1')], transport, now)).uncertain, 1)
+  }
+})
+
+test('a removed legacy webhook cannot block the active bot, even with a full older batch', async () => {
+  for (const fail of ['GET', 'POST']) {
+    const storage = store()
+    const botEnv = { ...env, DISCORD_GUILD_ID: '900000000000000001', DISCORD_BOT_FROM: new Date(now - 5000).toISOString(),
+      DISCORD_BOT_ID: '900000000000000010', DISCORD_BOT_TOKEN: 'test' }
+    let rejected = 0
+    const transport = async (url, opts) => {
+      if (url.includes('/webhooks/')) {
+        if (opts.method !== fail) return metadata()
+        rejected++
+        return Response.json({ code: 10015 }, { status: 404 })
+      }
+      if (url.endsWith('/users/@me')) return Response.json({ id: botEnv.DISCORD_BOT_ID, bot: true })
+      if (opts.method === 'GET') return Response.json({ id: channel, guild_id: botEnv.DISCORD_GUILD_ID, type: 0 })
+      return Response.json({ id: message, channel_id: channel, author: { id: botEnv.DISCORD_BOT_ID, bot: true } })
+    }
+    const rows = [...Array.from({ length: 6 }, (_, i) => article(String(i), now - 10000)), article('99')]
+    assert.deepEqual(await publishNews(storage, botEnv, rows, transport, now), { sent: 1, queued: 6, uncertain: 0 })
+    assert.equal((await storage.get('discord-news')).verifiedHook, botEnv.DISCORD_BOT_ID)
+    assert.equal((await publishNews(storage, botEnv, rows, transport, now + 300000)).sent, 0)
+    assert.equal(rejected, 1)
+  }
+})
+
+test('ability icons use spare line budget without removing text near the description limit', async () => {
+  const storage = store()
+  const icon = '<:wow_aaaaaaaaaaaaaaaaaaaaaaaa:223456789012345678>'
+  const botEnv = { ...env, DISCORD_GUILD_ID: '900000000000000001', DISCORD_BOT_FROM: cutoff,
+    DISCORD_BOT_ID: '900000000000000010', DISCORD_BOT_TOKEN: 'test',
+    SPELL_EMOJIS: { fetch: async () => Response.json([['spell_ice_lament', icon]]) } }
+  const story = { ...article('3'), description: 'Я'.repeat(3990),
+    highlights: ['Ледяная преграда.', 'Ледяная преграда!'],
+    abilities: [{ name: 'Ледяная преграда', texture: 'spell_ice_lament' }] }
+  let description
+  const transport = async (url, opts) => {
+    if (url.endsWith('/users/@me')) return Response.json({ id: botEnv.DISCORD_BOT_ID, bot: true })
+    if (opts.method === 'GET') return Response.json({ id: channel, guild_id: botEnv.DISCORD_GUILD_ID, type: 0 })
+    description = JSON.parse(opts.body).embeds[0].description
+    return Response.json({ id: message, channel_id: channel, author: { id: botEnv.DISCORD_BOT_ID, bot: true } })
+  }
+  await publishNews(storage, botEnv, [story], transport, now)
+  assert.equal(description.split(icon).length, 2)
+  assert.equal(description.replace(icon + '\u00a0', ''), newsCard(story).embeds[0].description)
+  assert.ok(description.length <= 4096)
+})
+
+test('a prior destination cooldown ends at sender cutover but a Discord rate limit survives it', async () => {
+  for (const status of [404, 429]) {
+    const storage = store()
+    const botEnv = { ...env, DISCORD_GUILD_ID: '900000000000000001', DISCORD_BOT_FROM: new Date(now - 5000).toISOString(),
+      DISCORD_BOT_ID: '900000000000000010', DISCORD_BOT_TOKEN: 'test' }
+    const transport = async (url, opts) => {
+      if (url.includes('/webhooks/')) return Response.json({ retry_after: 420 }, { status })
+      if (url.endsWith('/users/@me')) return Response.json({ id: botEnv.DISCORD_BOT_ID, bot: true })
+      if (opts.method === 'GET') return Response.json({ id: channel, guild_id: botEnv.DISCORD_GUILD_ID, type: 0 })
+      return Response.json({ id: message, channel_id: channel, author: { id: botEnv.DISCORD_BOT_ID, bot: true } })
+    }
+    await assert.rejects(publishNews(storage, env, [], transport, now - 10000), /destination could not be verified/)
+    assert.equal((await publishNews(storage, botEnv, [article('20')], transport, now)).sent, status === 429 ? 0 : 1)
+  }
+})
+
+test('a rejected webhook POST does not stall the same card after switching to a verified bot', async () => {
+  const storage = store()
+  const story = article('337')
+  const rejected = async (_, options) => options.method === 'GET' ? metadata() : new Response(null, { status: 403 })
+  assert.equal((await publishNews(storage, env, [story], rejected, now)).queued, 1)
+  const botEnv = { ...env, DISCORD_GUILD_ID: '900000000000000001', DISCORD_BOT_FROM: cutoff,
+    DISCORD_BOT_ID: '900000000000000010', DISCORD_BOT_TOKEN: 'test' }
+  const author = { id: botEnv.DISCORD_BOT_ID, bot: true }
+  const active = async (url, opts) => {
+    if (url.endsWith('/users/@me')) return Response.json(author)
+    if (opts.method === 'GET') return Response.json({ id: channel, guild_id: botEnv.DISCORD_GUILD_ID, type: 0 })
+    return Response.json({ id: message, channel_id: channel, author })
+  }
+  assert.equal((await publishNews(storage, botEnv, [story], active, now + 300000)).sent, 1)
+})

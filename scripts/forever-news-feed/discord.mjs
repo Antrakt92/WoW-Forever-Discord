@@ -72,8 +72,14 @@ function withNewsEmojis(card, abilities, emojis) {
   const [embed] = card.embeds
   if (!emojis?.size || !abilities?.length || !embed.description) return card
   const lines = embed.description.split('\n')
-  const description = lines.map(line => abilityLine(line, abilities, emojis, value => value)).join('\n')
-  if (description.length > MAX_DESCRIPTION) return card
+  let remaining = MAX_DESCRIPTION - embed.description.length
+  const description = lines.map(line => {
+    const decorated = abilityLine(line, abilities, emojis, value => value)
+    const cost = decorated.length - line.length
+    if (cost > remaining) return line
+    remaining -= cost
+    return decorated
+  }).join('\n')
   return { ...card, embeds: [{ ...embed, description }] }
 }
 
@@ -94,7 +100,7 @@ async function discord(fetcher, url, method, data, auth) {
 
 function confirmed(message, hookId, channel, bot) {
   return messageAuthor(message) === hookId && Boolean(message?.webhook_id) !== Boolean(bot) &&
-    message?.channel_id === channel && SNOWFLAKE.test(message.id ?? '')
+    message?.channel_id === channel && typeof message.id === 'string' && SNOWFLAKE.test(message.id)
 }
 
 function retryDelay(response, data) {
@@ -235,13 +241,31 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
   if (!saved || pruned || repaired || restored || additions.length && space) await storage.put(key, state)
   const list = () => Object.entries(state.queue)
   const result = sent => ({ sent, queued: list().length, uncertain: list().filter(([, item]) => item.sending).length })
-  const due = ([id, item]) => eligible(id, item) && !blocked.has(id) && !item.sending && (item.retryAt ?? 0) <= now
+  const activeSender = bot && now >= bot.from ? bot : undefined
+  // A destination rejection is sender-specific. A 429 has no retryHook and
+  // continues to pause both paths, including across sender changes.
+  if (state.retryHook && (state.retryHook !== (activeSender?.id ?? hookId) || state.retryAt <= now)) {
+    if (activeSender && state.retryHook === hookId) {
+      state.legacyHook = hookId
+      state.legacyRetryAt = state.retryAt
+    }
+    delete state.retryHook
+    delete state.retryAt
+    await storage.put(key, state)
+  }
+  const legacy = item => activeSender && item.date < activeSender.from
+  const due = ([id, item]) => eligible(id, item) && !blocked.has(id) && !item.sending && (item.retryAt ?? 0) <= now &&
+    !(legacy(item) && state.legacyHook === hookId && state.legacyRetryAt > now)
+  const deferLegacy = status => {
+    state.legacyHook = hookId
+    state.legacyRetryAt = currentTime() + ONE_HOUR
+    console.warn('Discord legacy webhook paused', { status })
+  }
   const recovery = env.DISCORD_RECONCILE
   const shouldRecover = recovery && !state.reconciled.includes(recovery)
   if ((!shouldRecover && !list().some(due) && discordWebhookVerified(state, secret, channel, now, bot)) ||
       (state.retryAt ?? 0) > now) return result(0)
 
-  const activeSender = bot && now >= bot.from ? bot : undefined
   const invalidateVerification = () => {
     delete state.verifiedHook
     delete state.verifiedGuild
@@ -253,10 +277,18 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
     const verify = async (target, matches) => {
       const response = await discord(fetcher, target, 'GET', undefined, endpoints.headers)
       const metadata = await response?.json().catch(() => undefined)
-      if (response?.ok && matches(metadata)) return
+      if (response?.ok && matches(metadata)) return true
+      if (sender !== activeSender && response?.status !== 429) {
+        deferLegacy(response?.status)
+        await storage.put(key, state)
+        return false
+      }
       invalidateVerification()
       if (response?.status === 429) state.retryAt = currentTime() + retryDelay(response, metadata)
-      if (DESTINATION_ERRORS.has(response?.status)) state.retryAt = currentTime() + ONE_HOUR
+      if (DESTINATION_ERRORS.has(response?.status)) {
+        state.retryHook = sender?.id ?? hookId
+        state.retryAt = currentTime() + ONE_HOUR
+      }
       await storage.put(key, state)
       if (response?.ok) throw new Error('Discord news ' + name + ' returned a different channel or identity')
       const status = response?.status ?? 'connection error'
@@ -267,8 +299,8 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
       await verify(sender.identityUrl, identity => identity?.id === sender.id && identity.bot === true)
       sender.verified = true
     }
-    await verify(endpoints.target, metadata => destinationVerified(metadata, { bot: sender, channelId: channel, hookId }))
-    if (sender !== activeSender) return
+    const verified = await verify(endpoints.target, metadata => destinationVerified(metadata, { bot: sender, channelId: channel, hookId }))
+    if (sender !== activeSender) return verified
     const checkedAt = currentTime()
     if (!discordWebhookVerified(state, secret, channel, checkedAt, bot)) {
       const verifiedId = sender?.id ?? hookId
@@ -280,6 +312,7 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
       await storage.put(key, state)
       if (changed) console.log('Discord news ' + name + ' destination verified')
     }
+    return true
   }
   await verifyDestination(activeSender)
   let deferredRetryId
@@ -292,13 +325,17 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
     deferredRetryId = retryId
   }
   const batch = list().filter(entry => entry[0] !== deferredRetryId && due(entry))
-    .sort(([, a], [, b]) => a.date - b.date).slice(0, 5)
+    .sort(([, a], [, b]) => a.date - b.date)
   let sent = 0
+  let attempts = 0
   for (const [index, [id, item]] of batch.entries()) {
+    if (attempts >= 5) break
+    if (!due([id, item])) continue
     const sender = bot && item.date >= bot.from ? bot : undefined
     const activeId = sender?.id ?? hookId
     const endpoints = publicationEndpoints(webhook, sender)
-    if (index > 0 || shouldRecover || sender !== activeSender) await verifyDestination(sender)
+    if ((index > 0 || shouldRecover || sender !== activeSender) && !await verifyDestination(sender)) continue
+    attempts++
     const emojis = sender ? await resolveEmojis(env.NEWS_PUBLISHER ?? env.SPELL_EMOJIS, item.abilities?.map(ability => ability.texture)) : undefined
     const card = withNewsEmojis(item.card, item.abilities, emojis)
     item.sending = true
@@ -306,11 +343,13 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
     await storage.put(key, state)
     const response = await discord(fetcher, endpoints.send, 'POST', card, endpoints.headers)
     const data = await response?.json().catch(() => undefined)
-    const wrongDestination = response?.ok && (
-      SNOWFLAKE.test(data?.channel_id ?? '') && data.channel_id !== channel ||
-      SNOWFLAKE.test(messageAuthor(data) ?? '') && messageAuthor(data) !== activeId
-    )
-    if (response?.ok && confirmed(data, activeId, channel, sender)) {
+    const wrongDestination = sender && env.NEWS_PUBLISHER && response?.status === 502 && data?.wrongDestination === true ||
+      response?.ok && (
+        SNOWFLAKE.test(data?.channel_id ?? '') && data.channel_id !== channel ||
+        SNOWFLAKE.test(messageAuthor(data) ?? '') && messageAuthor(data) !== activeId
+      )
+    const linkMatches = data?.embeds === undefined || data?.embeds?.[0]?.url === card.embeds[0].url
+    if (response?.ok && linkMatches && confirmed(data, activeId, channel, sender)) {
       state.receipts[id] = { messageId: data.id, at: currentTime() }
       delete state.queue[id]
       sent++
@@ -318,14 +357,19 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
       delete item.sending
       delete item.sendingHook
       const rejectedAt = currentTime()
-      item.retryAt = rejectedAt + ONE_HOUR
       console.warn('Discord rejected Wowhead news', { id, status: response.status })
       if (response.status === 429) {
         item.retryAt = state.retryAt = rejectedAt + retryDelay(response, data)
       } else if (DESTINATION_ERRORS.has(response.status)) {
-        invalidateVerification()
-        state.retryAt = item.retryAt
+        delete item.retryAt
+        if (sender !== activeSender) deferLegacy(response.status)
+        else {
+          invalidateVerification()
+          state.retryHook = activeId
+          state.retryAt = rejectedAt + ONE_HOUR
+        }
       } else {
+        item.retryAt = rejectedAt + ONE_HOUR
         item.payloadRejected = true
       }
     } else {
@@ -334,7 +378,7 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
     }
     await storage.put(key, state)
     if (wrongDestination) throw new Error('Discord news post returned a different channel or webhook')
-    if ([401, 403, 404, 429].includes(response?.status)) break
+    if (response?.status === 429 || sender === activeSender && DESTINATION_ERRORS.has(response?.status)) break
   }
   return result(sent)
 }
