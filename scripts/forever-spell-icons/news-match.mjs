@@ -1,6 +1,16 @@
 import { findNamedAbilities } from './ability-line.mjs'
 
-const classHeadings = new Set(['druid', 'hunter', 'mage', 'paladin', 'priest', 'rogue', 'shaman', 'warlock', 'warrior'])
+const specializations = new Map([
+  ['druid', ['balance', 'feral', 'feral combat', 'restoration']],
+  ['hunter', ['beast mastery', 'marksmanship', 'survival']],
+  ['mage', ['arcane', 'fire', 'frost']],
+  ['paladin', ['holy', 'protection', 'retribution']],
+  ['priest', ['discipline', 'holy', 'shadow']],
+  ['rogue', ['assassination', 'combat', 'subtlety']],
+  ['shaman', ['elemental', 'enhancement', 'restoration']],
+  ['warlock', ['affliction', 'demonology', 'destruction']],
+  ['warrior', ['arms', 'fury', 'protection']],
+])
 const plainName = value => value.normalize('NFC').replace(/\s+/gu, ' ').trim()
 
 function classSections(source) {
@@ -9,15 +19,21 @@ function classSections(source) {
   const sections = new Map()
   let classSlug
   for (const raw of source.split('\n')) {
-    const line = plainName(raw)
+    let line = plainName(raw)
     if (!line) continue
-    const heading = line.replace(/:$/, '').toLowerCase()
-    if (classHeadings.has(heading)) {
+    const heading = line.split(':', 1)[0].trim().toLowerCase()
+    if (specializations.get(classSlug)?.includes(line.replace(/:$/, '').toLowerCase())) continue
+    if (specializations.has(heading)) {
       classSlug = heading
-      continue
+      if (!line.includes(':')) continue
+      line = line.slice(line.indexOf(':') + 1).trim()
+      if (!line) continue
     }
-    if (/^(?:dungeons?|raids?|items?|professions?|quests?|pvp|world|zones?|creatures?|npcs?|bosses|races|classes)(?:\b|\s|$)/i.test(line) ||
-        /^[A-Z][\p{L}\s'’:-]+:?$/u.test(line) && !/[.!?]$/.test(line)) {
+    // The source reader joins non-contiguous excerpts with this marker.
+    const change = /\b(?:now|no longer|fixed|increased|reduced|decreased|changed|improved)\b/i.test(line)
+    if (line === '[…]' ||
+        /^(?:dungeons?|raids?|items?|professions?|quests?|pvp|world|zones?|creatures?|npcs?|boss(?:es)?|races|classes)\b/i.test(line) ||
+        !change && /^[A-Z][\p{L}\s'’:-]+$/u.test(line)) {
       classSlug = undefined
     }
     if (!classSlug) continue

@@ -22,3 +22,27 @@ test('leaves same-named spells unresolved within a class unless identity is uniq
   const effect = { ...frost, key: 'hunter-frost-trap-effect', texture: 'spell_frost_frostnova', ids: [13810] }
   assert.deepEqual(identifiedNewsAbilities('Hunter\nFixed Frost Trap.', [frost, effect]), [])
 })
+
+test('inline class labels and unpunctuated changes stay inside their own class sections', () => {
+  const text = 'Hunter: Frost Trap now lasts longer\nFreezing Trap cooldown reduced\n' +
+    'Paladin: Holy Shock now heals more'
+  assert.deepEqual(identifiedNewsAbilities(text, [frost, freezing, shock]), [frost, freezing, shock])
+  assert.deepEqual(identifiedNewsAbilities('Hunter\nFrost Trap now lasts longer\nFreezing Trap damage increased.',
+    [frost, freezing]), [frost, freezing])
+})
+
+test('truncated body boundaries and boss labels cannot borrow the previous player class', () => {
+  for (const boundary of ['[…]', 'Boss: Anubisath (Heroic)', 'NPC: New boss (Elite)']) {
+    assert.deepEqual(identifiedNewsAbilities('Hunter\nFixed Freezing Trap.\n' + boundary +
+      '\nFixed Frost Trap.', [frost, freezing]), [freezing])
+  }
+})
+test('a spec heading continues only its own class until the next section', () => {
+  const shaman = { classSlug: 'shaman', en: 'Chain Lightning' }
+  const priest = { classSlug: 'priest', en: 'Mind Flay' }
+  const source = 'Priest\nShadow\nMind Flay damage increased.\nShaman\nElemental\nChain Lightning now costs less.'
+  assert.deepEqual(identifiedNewsAbilities(source, [shaman, priest]), [shaman, priest])
+  for (const boundary of ['Elemental', 'Dungeon Boss', '[…]\nShadow']) {
+    assert.deepEqual(identifiedNewsAbilities('Priest\n' + boundary + '\nMind Flay damage increased.', [priest]), [])
+  }
+})

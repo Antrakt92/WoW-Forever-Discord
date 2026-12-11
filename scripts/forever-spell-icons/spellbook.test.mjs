@@ -34,3 +34,23 @@ test('loads only the two expected class spellbooks and rejects oversized and uns
   await assert.rejects(collectSpellbook('../mage', transport), /Unsupported/)
   await assert.rejects(collectSpellbook('mage', async () => new Response('x'.repeat(2 * 1024 * 1024 + 1))), /size limit/)
 })
+
+test('incomplete spell rows cannot pair as real abilities or hide valid records', () => {
+  const page = name => {
+    const row = { id: 'mage-ice-barrier', icon: 'spell_ice_lament', name, ranks: [{ forever: { spell_id: 11426 } }] }
+    const spells = [null, { ...row, id: 'mage-missing', icon: null }, { ...row, id: 'mage-array', icon: ['bad'] },
+      { ...row, id: 'mage-invalid', ranks: [null] }, row]
+    const props = { classSlug: 'mage', book: { tabs: [null, {}, { spells }] } }
+    const chunk = [1, 'f:' + JSON.stringify(['$', '$L78', null, props]) + '\n']
+    return '<script>self.__next_f.push(' + JSON.stringify(chunk) + ')</script>'
+  }
+  assert.deepEqual(pairedSpellbook(page('Ice Barrier'), page('Ледяная преграда'), 'mage').map(row => row.key),
+    ['mage-ice-barrier'])
+})
+
+test('rejected spellbook responses release their body without consuming a download slot', async () => {
+  let cancelled = 0
+  await assert.rejects(collectSpellbook('mage', async () =>
+    new Response(new ReadableStream({ cancel() { cancelled++ } }), { status: 503 })), /Could not read/)
+  assert.equal(cancelled, 2)
+})

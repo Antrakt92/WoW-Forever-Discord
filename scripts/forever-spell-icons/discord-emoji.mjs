@@ -1,7 +1,8 @@
+import { validTexture } from './spellbook.mjs'
+
 const api = 'https://discord.com/api/v10'
 const iconOrigin = 'https://wow.zamimg.com/images/wow/icons/large/'
 const snowflake = /^\d{17,20}$/
-const textureName = /^[a-z0-9][a-z0-9_-]{1,110}$/
 const emojiName = /^wow_[\da-f]{24}$/
 const maxImageBytes = 256 * 1024
 
@@ -65,7 +66,7 @@ async function imageData(texture, transport, signal) {
 export async function provisionAbilityEmojis(textures, { applicationId, token, transport = fetch }) {
   const output = new Map()
   if (!snowflake.test(applicationId ?? '') || typeof token !== 'string' || !token) return output
-  const wanted = [...new Set(textures.filter(texture => typeof texture === 'string' && textureName.test(texture)))].slice(0, 512)
+  const wanted = [...new Set(textures.filter(validTexture))].slice(0, 512)
   if (!wanted.length) return output
   const signal = AbortSignal.timeout(15000)
   const url = api + '/applications/' + applicationId + '/emojis'

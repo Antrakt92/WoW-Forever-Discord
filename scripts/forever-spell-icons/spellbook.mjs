@@ -1,6 +1,6 @@
 const classes = ['druid', 'hunter', 'mage', 'paladin', 'priest', 'rogue', 'shaman', 'warlock', 'warrior']
 const spellSlug = /^[a-z0-9]+(?:-[a-z0-9]+)+$/
-const iconTexture = /^[a-z0-9][a-z0-9_-]{1,110}$/
+export const validTexture = value => typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{1,110}$/.test(value)
 const origin = 'https://foreverchanges.pro'
 const maxBytes = 2 * 1024 * 1024
 
@@ -23,11 +23,12 @@ function spellbookModel(html, classSlug) {
 }
 
 function rows(model) {
-  return model.tabs.flatMap(tab => tab.spells).flatMap(spell => {
-    if (!spellSlug.test(spell.id) || !iconTexture.test(spell.icon) || typeof spell.name !== 'string' ||
+  return model.tabs.flatMap(tab => Array.isArray(tab?.spells) ? tab.spells : []).flatMap(spell => {
+    if (typeof spell?.id !== 'string' || !spellSlug.test(spell.id) ||
+        !validTexture(spell.icon) || typeof spell.name !== 'string' ||
         !spell.name.trim() || !Array.isArray(spell.ranks)) return []
     const ranks = spell.ranks.flatMap(rank => {
-      const id = rank.forever?.spell_id
+      const id = rank?.forever?.spell_id
       return Number.isSafeInteger(id) && id > 0 ? [id] : []
     })
     return ranks.length ? [{ key: spell.id, name: spell.name, texture: spell.icon, ranks: [...new Set(ranks)] }] : []
@@ -56,6 +57,7 @@ async function spellbookPage(classSlug, locale, transport) {
   const url = origin + locale + '/spellbook/' + classSlug
   const response = await transport(url, { signal: AbortSignal.timeout(10000), redirect: 'manual' })
   if (!response.ok || Number(response.headers.get('content-length')) > maxBytes || !response.body) {
+    await response.body?.cancel().catch(() => {})
     throw new Error('Could not read ForeverChanges spellbook for ' + classSlug + locale)
   }
   const reader = response.body.getReader()
