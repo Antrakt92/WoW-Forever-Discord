@@ -533,12 +533,16 @@ async function draftArticle(ai, { title, context, body, abilities }, review = fa
   if (result?.finish_reason === 'length' || result?.finishReason === 'length') throw new TranslationQualityError('Truncated response')
   const raw = typeof result?.response === 'string' ? result.response.trim() : ''
   const normalized = raw.split(/\r?\n/).map(cleanProse).join('\n')
+    .replace(/BlizzCon объявила/gu, name => /Blizzard [^.]*announced that BlizzCon/i.test(source) ? 'Blizzard объявила' : name)
   const response = terms.reduce((text, [, , replacements = []]) => replacements.reduce(
     (line, [pattern, name]) => line.replace(pattern, name), text), normalized)
   if (body) {
     const [generatedHeadline, ...lines] = response.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
     const headlineSource = protectedTerms.some(([english]) => english.test(title)) ? title : source
-    const derivedHeadline = /Wowhead's new Find a Crafter tool/i.test(body) ? 'На Wowhead можно найти мастера по нужному рецепту' :
+    const raidNerfs = /^Massive WoW: Forever Raid Nerfs to Barrow Deeps and Hyjal Summit\b/i.test(title) &&
+      /^Blizzard has pushed [^.]+reducing the health and damage of many enemies in the raids\./.test(body)
+    const derivedHeadline = raidNerfs ? 'Barrow Deeps и Hyjal Summit стали проще' :
+      /Wowhead's new Find a Crafter tool/i.test(body) ? 'На Wowhead можно найти мастера по нужному рецепту' :
       /World of Warcraft is coming to Season 2 of Secret Level on Prime Video!/i.test(body) ? 'Во втором сезоне Secret Level покажут историю по World of Warcraft' :
       /For World of Warcraft, this reward is Cuddly Sapphire Grrgle/.test(body) && /Timewalking/.test(body) ?
         'За вход на сайт Timewalking дают плюшевого мурлока для WoW' :
@@ -546,7 +550,7 @@ async function draftArticle(ai, { title, context, body, abilities }, review = fa
       /Chromatic Elite Guards now respawn with General Drakkisath\./i.test(body)
       ? 'Стражи Драккисата снова появляются вместе с боссом' : liveShields ? 'В WoW Forever усилили щиты магов и жрецов' : facts.find(fact => fact.headline)?.headline
     const validHeadline = derivedHeadline || safeTranslation(generatedHeadline) && supported(generatedHeadline, headlineSource)
-    const headline = derivedHeadline ?? (validHeadline ? generatedHeadline :
+    const headline = derivedHeadline ?? (validHeadline ? generatedHeadline.replace(/(?<=\p{Ll}{4})\.$/u, '') :
       generatedHeadline && !balance.supports(generatedHeadline) ? FALLBACK_TITLE : undefined)
     if (!headline) throw new TranslationQualityError('Invalid Russian headline')
     const bullets = /^[-•]\s+/
@@ -558,15 +562,20 @@ async function draftArticle(ai, { title, context, body, abilities }, review = fa
     const points = rawPoints.flatMap(line => balance.known ? line.split(/;\s+/u) : [line])
       .filter(line => supportedDetail(line, 600) && line !== headline)
     const balanceRejected = [lead, ...rawPoints].some(line => line && !balance.supports(line))
-    const primary = facts.find(fact => fact.headline)?.text
+    const primary = facts.find(fact => fact.headline)?.text ??
+      (raidNerfs ? 'В обоих рейдах многим противникам снизили урон и запас здоровья.' : undefined)
     const verifiedLead = primary ?? (liveShields ? 'Правки уже действуют на игровых серверах.' :
       supportedDetail(lead, 300) && !bullets.test(lead) && distinctProse([lead], [headline]).length ? lead :
+      facts.find(fact => fact.text.length <= 300 && fact.topic.test(title) && fact.topic.test(headline))?.text ??
       points.find(point => point.length <= 300) ?? facts[0]?.text ?? rollout)
     const description = verifiedLead ?? (balanceRejected ? FALLBACK_DETAIL : undefined)
+    // If every raid-size bullet was rejected, retry instead of shipping only the teaser.
+    const lostSizes = rawPoints.length >= 2 && !points.length && /\b\d+-player raid/i.test(body) &&
+      ![headline, description, ...facts.map(fact => fact.text)].some(line => /\d+\s*(?:игрок|чел)/iu.test(line))
     if (!description && !points.length) throw new TranslationQualityError('Missing Russian news digest')
     const highlights = distinctProse([...(rollout ? [rollout] : []), ...facts.map(fact => fact.text), ...points], [headline, description])
     return { translation: { title: headline, ...(description && { description }), highlights },
-      needsReview: !validHeadline || !verifiedLead && balanceRejected || [lead, ...rawPoints].some(line => repeatedWord.test(line)) }
+      needsReview: lostSizes || !validHeadline || !verifiedLead && balanceRejected || [lead, ...rawPoints].some(line => repeatedWord.test(line)) }
   }
   const [headline, summary, ...extra] = context ? response.split(/\r?\n/) : [response]
   if (!safeTranslation(headline) || !supported(headline)) throw new TranslationQualityError('Invalid Russian headline')

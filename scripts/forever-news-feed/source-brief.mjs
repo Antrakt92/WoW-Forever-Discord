@@ -1,4 +1,7 @@
 import { classLabels } from '../forever-interactions/commands.mjs'
+import { raidPreview } from './raid-preview.mjs'
+import { raidLoot } from './raid-loot.mjs'
+import { rewardBrief } from './rewards.mjs'
 import { tuningBrief } from './tuning.mjs'
 
 // For compact fact patterns, keep the conditions and numbers together. These rules
@@ -6,10 +9,21 @@ import { tuningBrief } from './tuning.mjs'
 export function sourceBrief(item, rollout) {
   const { title, body } = item
   if (!body) return
-  const tuning = tuningBrief(item, rollout)
-  if (tuning) return tuning
+  const brief = tuningBrief(item, rollout) ?? rewardBrief(item) ?? raidPreview(item) ?? raidLoot(item)
+  if (brief) return brief
   const has = (...parts) => parts.every(part => body.includes(part))
   const card = (title, description, ...highlights) => ({ title, description, highlights: highlights.filter(Boolean) })
+  if (has("Wowhead's new Find a Crafter tool", 'players who upload their characters with the Client are listed',
+    'Search for the recipe or item you need, then filter by Region, Ruleset, Faction, and how recently they were online',
+    'copy the templated whisper and send it their way'))
+    return card('На Wowhead можно найти мастера по рецепту',
+      'В Find a Crafter введи название предмета или рецепта. В списке будут персонажи, которых игроки загрузили через Wowhead Client.',
+      'Выбери регион, тип сервера и фракцию. Можно отфильтровать мастеров по тому, когда они последний раз заходили в игру.',
+      'Скопируй готовое сообщение и отправь его мастеру в личку в игре.')
+  if (/^Announced at the Game Awards, World of Warcraft is coming to Season 2 of Secret Level on Prime Video!/.test(body) &&
+      has('adult animated anthology series', 'Azeroth is coming to Secret Level Season 2.'))
+    return card('Во втором сезоне Secret Level покажут историю об Азероте',
+      'О появлении World of Warcraft в мультсериале Prime Video объявили на The Game Awards.')
   const episode = /^WoW: Forever Podcast Episode (\d{1,3}): (.+)$/.exec(title)
   if (episode && /WoW: Forever podcast/i.test(body)) {
     if (episode[2] === 'Design Philosophy' && /design philosophy/i.test(body))
