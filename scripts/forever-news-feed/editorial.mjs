@@ -9,6 +9,10 @@ export function cleanProse(line) {
     .replace(/(?<!\p{L})Хайджал Суммит(?!\p{L})/gu, 'Hyjal Summit')
     .replace(/Хайжал Саммит/gu, 'Hyjal Summit')
     .replace(/пластинчат(?:ых доспехах|ые доспехи)/gu, phrase => phrase.endsWith('ах') ? 'латах' : 'латы')
+    .replace(/, делая (?:их|рейды|подземелья) более доступными для широкого спектра (?:рейдовых )?групп[.!]?$/iu, '.')
+    .replace(/любимые mounts(?!\p{L})/gu, 'любимые маунты')
+    .replace(/^Техническое обслуживание в регионе NA (?:теперь )?продлено до /u, 'В Северной Америке техработы продлили до ')
+    .replace(/^Техническое обслуживание (.+?) продлено$/u, 'В $1 продлили техработы')
     .replace(/на живых серверах/gu, 'на игровых серверах')
     .replace(/^(?:заголовок|headline|лид|краткое содержание|ключевые изменения|итог|резюме):\s+/iu, '')
     .replace(/^(?:#{1,4} )?([-•] )?\*\*([^*]+)\*\*$/u, '$1$2')
@@ -72,6 +76,14 @@ function* numbers(input, english) {
 // An unrelated count in the same article cannot substantiate a duration, rank or raid size.
 export function supportedProse(text, source = '') {
   if (typeof text !== 'string' || !complete(text)) return false
+  // Some fluent-looking translations confuse currency, containers and dungeons.
+  if (/\bUndermine (?:Supply Crates?|Reals?)\b/i.test(source) &&
+      /ящик\p{L}* (?:снабжения |с припасами )?(?:из )?подземелья|за реал(?:ы|ов)(?!\p{L})/iu.test(text)) return false
+  if (/(?:ящик|сундук|контейнер)\p{L}* [^.!?]{0,80}выпуска\p{L}* [^.!?]{0,40}(?:добыч|наград|предмет)/iu.test(text) ||
+      /(?:^|\s)\d+[-‑]игров\p{L}* рейд/iu.test(text)) return false
+  if (/тканев\p{L}* (?:брон|доспех|экипиров)/iu.test(text) && !/\bcloth\b/i.test(source)) return false
+  if (/\bwhat is (?:the )?shamans?[’']? niche\b[^?]*\?/i.test(source) &&
+      /ниш\p{L}* [^.!?]{0,40}не определен/iu.test(text)) return false
   // Non-ASCII names can be legitimate (e.g. a guild). Require the actual
   // source spelling before accepting a stray word from another language.
   for (const [word] of text.matchAll(/\p{Script=Latin}+/gu)) {
