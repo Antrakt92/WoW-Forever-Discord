@@ -41,10 +41,10 @@ function alchemy(body) {
   }
 }
 
-// The December 11 rank labels in Wowhead disagree with the per-rank values in ForeverChanges.
-// Keep only the common facts for this exact source revision. The patch channel carries the numbers.
+// Wowhead corrected its December 11 rank labels. Only the corrected revision explicitly
+// confirms that the last rank did not change. Never apply the correction to an unknown draft.
 const reviewed = new Map([
-  ['384196', 'f3ede48bfb64721d03e883cececcff41545d420acf5788f7be019aac0428d0ec'],
+  ['384196', 'add66517e106b848b0791f78c84ffb42fe37c8ea0ed01b2feff0442405250a82'],
   ['384200', '07a06d30bf95837925c931d959786eb0da63e56b0508a68192484ce08b7f4c65'],
 ])
 export async function reviewedBrief({ id, title, body }) {
@@ -55,11 +55,11 @@ export async function reviewedBrief({ id, title, body }) {
   if (id === '384200') return alchemy(body)
   return {
     title: 'Магам и жрецам усилили щиты, чернокнижникам — «Похищение жизни»',
-    description: 'На первых двух рангах «Ледяная преграда» теперь поглощает примерно на 20% больше урона.',
+    description: 'Усилили только младшие ранги. Если уже пользуешься максимальным рангом, для тебя ничего не изменилось.',
     highlights: [
-      'Маг. На младших рангах больше урона поглощают и «Щит маны», «Защита от огня» и «Защита от магии льда».',
-      'Жрец. «Слово силы: Щит» на младших рангах поглощает примерно на 30% больше урона.',
-      'Чернокнижник. На младших рангах «Похищение жизни» восстанавливает примерно на 20% больше здоровья в секунду.',
+      'Маг. «Ледяная преграда» поглощает на 10–20% больше урона, «Щит маны» — на 8–20%. «Защита от огня» и «Защита от магии льда» стали сильнее на 15–30%.',
+      'Жрец. «Слово силы: Щит» поглощает на 6,9–30% больше урона в зависимости от ранга.',
+      'Чернокнижник. «Похищение жизни» вытягивает на 10–20% больше здоровья в секунду.',
     ],
   }
 }
