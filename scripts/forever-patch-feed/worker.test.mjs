@@ -1567,3 +1567,157 @@ test('an idle bot checks its own identity and channel even with an unavailable l
   assert.deepEqual(seen, ['https://discord.com/api/v10/users/@me',
     'https://discord.com/api/v10/channels/' + config.DISCORD_CHANNEL_ID])
 })
+
+test('a different channel or message in an edit receipt cannot close a patch revision', async () => {
+  for (const receipt of [
+    () => message('12345678901', null, '999'),
+    () => message('98765432101'),
+    () => new Response('broken'),
+  ]) {
+    const worker = harness()
+    await worker.sync()
+    worker.setPage(article('Урон увеличен на 10%.'))
+    worker.onPatch(receipt)
+    await assert.rejects(worker.sync(), /confirm the edited message/)
+    assert.equal(worker.data.get('patch:' + guid).hash, null)
+    worker.onPatch(() => message('12345678901'))
+    assert.equal(await worker.sync(), 1)
+    assert.deepEqual(worker.calls.map(call => call.method), ['POST', 'PATCH', 'PATCH'])
+  }
+})
+
+test('queued Blizzard first sends respect a changed publication cutoff and resume without duplicates', async () => {
+  const worker = harness()
+  const config = { BLIZZARD_PUBLISH_SINCE: blizzardCutover, EXISTING_GUID: guid }
+  worker.onPost(() => new Response(null, { status: 429 }))
+  await assert.rejects(worker.sync(config, blizzardNow), /HTTP 429/)
+  worker.onPost(body => message('23456789012', body))
+  const later = { ...config, BLIZZARD_PUBLISH_SINCE: '2026-12-11T02:45:00Z' }
+  assert.equal(await worker.sync(later, blizzardNow + 60_000), 0)
+  assert.equal(worker.calls.length, 1)
+  assert.equal(await worker.sync(config, blizzardNow + 120_000), 1)
+  assert.equal(await worker.sync(config, blizzardNow + 180_000), 0)
+  assert.equal(worker.calls.length, 2)
+})
+
+test('a removed legacy webhook cannot block bot posts or switch ownership of a previous patch', async () => {
+  const { store, fetcher, setFeed, setPage } = harness()
+  const channel = '900000000000000005'
+  const guild = '900000000000000001'
+  const bot = '900000000000000010'
+  const config = { ...env, DISCORD_CHANNEL_ID: channel }
+  const changedDate = new Date(Date.parse(day) + 10_000).toUTCString()
+  const next = 'hotfix-2026-12-01-evening'
+  let removed = false
+  let botPosts = 0
+  const transport = async (url, options) => {
+    if (url.startsWith(webhook)) {
+      if (removed) return Response.json({ code: 10015 }, { status: 404 })
+      return options.method === 'GET' ? Response.json({ id: webhookId, channel_id: channel })
+        : message('12345678901', null, channel)
+    }
+    if (url.startsWith('https://discord.com/')) {
+      if (url.endsWith('/users/@me')) return Response.json({ id: bot, bot: true })
+      if (options.method === 'GET') return Response.json({ id: channel, guild_id: guild, type: 0 })
+      botPosts++
+      return Response.json({ id: '12345678902', channel_id: channel, author: { id: bot, bot: true } })
+    }
+    return fetcher(url, options)
+  }
+  setFeed(item())
+  setPage(entry(patch, '<p>Первая правка.</p>'))
+  assert.equal(await sync(config, store, transport, week), 1)
+  removed = true
+  setFeed(item() + item(next, changedDate))
+  setPage(entry(patch, '<p>Старая правка изменена.</p>') + entry(next, '<p>Новая правка.</p>'))
+  const enabled = { ...config, DISCORD_BOT_FROM: changedDate, DISCORD_BOT_ID: bot,
+    DISCORD_BOT_TOKEN: 'test', DISCORD_GUILD_ID: guild }
+  for (let cycle = 0; cycle < 2; cycle++) {
+    await assert.rejects(sync(enabled, store, transport, week + cycle), /HTTP 404/)
+    assert.equal(botPosts, 1)
+    assert.equal((await store.get('patch:' + guid)).hookId, webhookId)
+    assert.equal((await store.get('patch:foreverchanges-' + next)).hookId, bot)
+  }
+})
+
+test('an official backlog of held posts cannot hide a new release behind the page boundary', async () => {
+  const worker = harness()
+  for (let i = 0; i < 200; i++) {
+    const id = 'blizzard-hotfix-2403040-' + (10000000 + i)
+    worker.data.set('blizzardInbox:' + id, { entry: { guid: id, date: blizzardNow - 86400_000 } })
+    worker.data.set('patch:' + id, { ids: [], pending: 1 })
+  }
+  const opts = { BLIZZARD_PUBLISH_SINCE: blizzardCutover, EXISTING_GUID: guid }
+  assert.equal(await worker.sync(opts, blizzardNow), 0)
+  assert.equal(await worker.sync(opts, blizzardNow + 900_000), 1)
+  assert.equal(await worker.sync(opts, blizzardNow + 1800_000), 0)
+  assert.equal(worker.calls.length, 1)
+  assert.equal(worker.data.get('patch:blizzard-hotfix-2403040-10000000').pending, 1)
+})
+
+test('recovery cannot stall the other sender after cutover or rollback, except during rate limits', async () => {
+  for (const [rollback, status] of [[false, 404], [true, 403], [false, 429]]) {
+    const { store, fetcher, setFeed, setPage } = harness()
+    const channel = '900000000000000005'
+    const guild = '900000000000000001'
+    const bot = '900000000000000010'
+    const changedDate = new Date(Date.parse(day) + 10_000).toUTCString()
+    const next = 'hotfix-2026-12-01-evening'
+    const config = { ...env, DISCORD_CHANNEL_ID: channel, DISCORD_BOT_FROM: rollback ? '2099-01-01' : changedDate,
+      DISCORD_BOT_ID: bot, DISCORD_BOT_TOKEN: 'test', DISCORD_GUILD_ID: guild,
+      DISCORD_RECOVERY: JSON.stringify({ id: 'check-old', guid, part: 1, action: 'adopt', messageId: '12345678901' }) }
+    const pending = { ids: [], pending: 1, hookId: rollback ? bot : webhookId }
+    await store.put('patch:' + guid, pending)
+    setFeed(item() + item(next, changedDate))
+    setPage(entry(patch, '<p>Первая правка.</p>') + entry(next, '<p>Вторая правка.</p>'))
+    const posts = []
+    const transport = async (url, options) => {
+      if (!url.startsWith('https://discord.com/')) return fetcher(url, options)
+      if (url.endsWith('/messages/12345678901')) return Response.json({ code: 10015, retry_after: 90 }, { status })
+      if (url.endsWith('/users/@me')) return Response.json({ id: bot, bot: true })
+      const hook = url.startsWith(webhook)
+      if (options.method === 'GET') return Response.json(hook ? { id: webhookId, channel_id: channel } :
+        { id: channel, guild_id: guild, type: 0 })
+      posts.push(hook ? webhookId : bot)
+      return hook ? message('12345678902', null, channel) :
+        Response.json({ id: '12345678902', channel_id: channel, author: { id: bot, bot: true } })
+    }
+    await assert.rejects(sync(config, store, transport, week), new RegExp('HTTP ' + status))
+    assert.deepEqual(await store.get('patch:' + guid), pending)
+    assert.deepEqual(posts, status === 429 ? [] : [rollback ? webhookId : bot])
+    if (status === 429) assert.ok(await store.get('discordRetry:' + bot) >= week + 90_000)
+  }
+})
+
+test('a failed recovery check cannot cache the ETag of a skipped legacy edit', async () => {
+  const { store, fetcher, setFeed, setPage } = harness()
+  const channel = '900000000000000005'
+  const guild = '900000000000000001'
+  const bot = '900000000000000010'
+  const config = { ...env, DISCORD_CHANNEL_ID: channel, DISCORD_BOT_FROM: new Date(week - 1000).toISOString(),
+    DISCORD_BOT_ID: bot, DISCORD_BOT_TOKEN: 'test', DISCORD_GUILD_ID: guild }
+  const edits = []
+  const transport = async (url, options) => {
+    if (!url.startsWith('https://discord.com/')) return fetcher(url, options)
+    if (url.endsWith('/users/@me')) return Response.json({ id: bot, bot: true })
+    if (!url.startsWith(webhook)) return Response.json({ id: channel, guild_id: guild, type: 0 })
+    if (url.endsWith('/messages/12345678901')) return Response.json({ code: 10015 }, { status: 404 })
+    if (options.method === 'GET') return Response.json({ id: webhookId, channel_id: channel })
+    if (options.method === 'PATCH') edits.push(JSON.parse(options.body))
+    return message('12345678902', null, channel)
+  }
+  setFeed(item())
+  setPage(entry(patch, '<p>Первая версия.</p>'))
+  assert.equal(await sync(config, store, transport, week), 1)
+  const pendingGuid = 'foreverchanges-pending'
+  await store.put('patch:' + pendingGuid, { ids: [], pending: 1, hookId: webhookId })
+  setPage(entry(patch, '<p>Новая версия.</p>'))
+  const DISCORD_RECOVERY = JSON.stringify({ id: 'check-legacy', guid: pendingGuid, part: 1, action: 'adopt',
+    messageId: '12345678901' })
+  await assert.rejects(sync({ ...config, DISCORD_RECOVERY }, store, transport, week + 1), /HTTP 404/)
+  assert.equal(edits.length, 0)
+  assert.equal(await sync(config, store, transport, week + 2), 1)
+  assert.match(JSON.stringify(edits[0]), /Новая версия/)
+  assert.equal(await sync(config, store, transport, week + 3), 0)
+  assert.equal(edits.length, 1)
+})

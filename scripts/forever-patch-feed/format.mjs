@@ -1,3 +1,4 @@
+import { validTexture } from '../forever-spell-icons/spellbook.mjs'
 import { abilityLine } from '../forever-spell-icons/ability-line.mjs'
 
 export const SITE = 'https://foreverchanges.pro'
@@ -10,7 +11,11 @@ const colors = {
   mage: 0x3fc7eb, warlock: 0x8788ee, druid: 0xff7c0a,
   undead: 0x77865a,
 }
-const entities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' }
+const entities = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', thinsp: ' ', ensp: ' ', emsp: ' ',
+  laquo: '«', raquo: '»', ldquo: '“', rdquo: '”', bdquo: '„', lsquo: '‘', rsquo: '’',
+  mdash: '—', ndash: '–', minus: '−', times: '×', hellip: '…', rarr: '→', plusmn: '±',
+}
 const attributesPattern = String.raw`(?:"[^"]*"|'[^']*'|[^"'<>])*`
 function rawTextPattern(tag) {
   // A self-closing SVG title is common and does not start a text region.
@@ -397,9 +402,9 @@ function linkedAbilities(body) {
     const images = descendants(link, node => node.tag === 'img')
     if (images.length !== 1) continue
     const source = attr(images[0].attrs, 'src')
-    const texture = /^\/icon\/([a-z0-9][a-z0-9_-]{1,110})\.jpg$/.exec(source)?.[1]
+    const texture = /^\/icon\/([^/]+)\.jpg$/.exec(source)?.[1]
     const name = normalize(nodeText(link))
-    if (!texture || !name || name.length > 160) continue
+    if (!validTexture(texture) || !name || name.length > 160) continue
     const previous = identities.get(id)
     if (previous && (previous.name !== name || previous.texture !== texture)) conflicting.add(id)
     identities.set(id, { id, name, texture })

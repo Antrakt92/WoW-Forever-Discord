@@ -104,6 +104,15 @@ function discordUnavailable(error) {
     error.status === 404 && error.code === 10015)
 }
 
+// An old sender can lose access after cutover. Report its failed edit, but
+// leave the independently verified active sender available for new cards.
+function stopDelivery(error, ownerId, bot, now, signals) {
+  if (!discordUnavailable(error)) return false
+  if (!bot || !ownerId || error.status === 429 || (ownerId === bot.id) === (now >= bot.from)) return true
+  signals.unavailableSender = ownerId
+  return false
+}
+
 function rejectedPayload(error) {
   return error instanceof DiscordError && [400, 405, 413, 415, 422].includes(error.status)
 }
@@ -168,16 +177,12 @@ async function validateDestination(fetcher, webhook, destination) {
   const endpoints = publicationEndpoints(webhook, destination.bot)
   const metadata = await discord(fetcher, endpoints.target, 'GET', undefined, false, endpoints.headers)
   const actual = await metadata.json().catch(() => null)
-  if (destination.bot) {
-    if (!destinationVerified(actual, destination)) throw new DestinationMismatchError('Discord bot channel or guild differs')
-    return
-  }
-  if (actual?.channel_id !== destination.channelId || actual?.id !== destination.hookId) {
-    throw new DestinationMismatchError('Discord webhook belongs to a different channel or webhook')
-  }
-  if (destination.guildId && actual.guild_id !== destination.guildId) {
+  if (destinationVerified(actual, destination)) return
+  if (bot) throw new DestinationMismatchError('Discord bot channel or guild differs')
+  if (actual?.channel_id === destination.channelId && actual?.id === destination.hookId) {
     throw new DestinationMismatchError('Discord webhook belongs to a different guild')
   }
+  throw new DestinationMismatchError('Discord webhook belongs to a different channel or webhook')
 }
 
 async function changeMessage(fetcher, webhook, destination, id, method, payload) {
@@ -187,7 +192,14 @@ async function changeMessage(fetcher, webhook, destination, id, method, payload)
     await validateDestination(fetcher, webhook, destination)
     try {
       const response = await discord(fetcher, url, method, payload, multipart, endpoints.headers)
-      await response.body?.cancel().catch(() => {})
+      if (method === 'PATCH' && response.status !== 204) {
+        const receipt = await response.json().catch(() => null)
+        if (!messageMatches(receipt, destination, id)) {
+          throw new DestinationMismatchError('Discord response did not confirm the edited message, sender and channel')
+        }
+      } else {
+        await response.body?.cancel().catch(() => {})
+      }
     } catch (error) {
       // Discord has returned HTTP 500 for a large edit that fits its embed limits.
       // Only a PATCH to a known message can be retried in compact form safely.
@@ -261,6 +273,10 @@ async function recover(command, store, webhook, destination, legacy, fetcher, bo
   if (action === 'adopt') {
     const endpoints = publicationEndpoints(webhook, destination.bot)
     const response = await discord(fetcher, endpoints.message(messageId), 'GET', undefined, false, endpoints.headers)
+      .catch(error => {
+        if (error instanceof DiscordError) error.recoveryOwnerId = destination.hookId
+        throw error
+      })
     const data = await response.json().catch(() => null)
     if (!messageMatches(data, destination, messageId) || state.ids.includes(messageId) ||
         (state.pendingReceipt && state.pendingReceipt !== messageId) ||
@@ -426,6 +442,18 @@ async function publish(record, article, payloads, store, webhook, destination, l
   return true
 }
 
+async function readInboxPage(store, name) {
+  const cursorKey = name + 'Cursor'
+  const startAfter = await store.get(cursorKey)
+  const records = await store.list({ prefix: name + ':', startAfter, limit: INBOX_SCAN_SIZE })
+  if (records.size === INBOX_SCAN_SIZE) {
+    await store.put(cursorKey, [...records.keys()].at(-1))
+  } else if (startAfter) {
+    await store.delete(cursorKey)
+  }
+  return records
+}
+
 async function inbox(env, store, cutoff, now, fetcher, readSource) {
   const eligible = entry => entry.date >= cutoff && entry.guid !== env.EXISTING_GUID &&
     (!env.ONLY_GUID || entry.guid === env.ONLY_GUID)
@@ -483,13 +511,7 @@ async function inbox(env, store, cutoff, now, fetcher, readSource) {
       ...(patch?.pending && prior?.article ? { article: prior.article } : {}),
     })
   }
-  const cursor = await store.get('inboxCursor')
-  const records = await store.list({ prefix: 'inbox:', startAfter: cursor, limit: INBOX_SCAN_SIZE })
-  if (records.size === INBOX_SCAN_SIZE) {
-    await store.put('inboxCursor', [...records.keys()].at(-1))
-  } else if (cursor) {
-    await store.delete('inboxCursor')
-  }
+  const records = await readInboxPage(store, 'inbox')
   let removed = 0
   for (const [key, record] of records) {
     const expired = eligible(record.entry) && record.entry.date < now - RECHECK_AGE && !env.ONLY_GUID
@@ -683,6 +705,7 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
   let archiveBudgetError
   const issues = mainError ? [mainError.message] : []
   for (const { record, mayUseSnapshot, retryFromSnapshot, wasComplete, owner } of [...mainRecords, ...archivedRecords]) {
+    if (signals.unavailableSender === owner.hookId) continue
     const { entry } = record
     const key = 'inbox:' + entry.guid
     try {
@@ -783,7 +806,7 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
         await store.put(key, record)
       }
       issues.push(`${entry.guid}: ${error.message}`)
-      if (discordUnavailable(error)) throw error
+      if (stopDelivery(error, owner.hookId, bot, now, signals)) throw error
     }
   }
   if (archiveBudgetError) {
@@ -791,7 +814,8 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
     console.warn(archiveBudgetError.message)
   }
   if (issues.length) throw new Error(issues.join('\n'))
-  if (!archiveBudgetError) {
+  // Failed recovery can skip an owner's edits without raising a local delivery error.
+  if (!archiveBudgetError && !signals.unavailableSender) {
     await store.put('source', { etag: archivedRecords.length ? null : page.headers.get('etag'), feedHash })
   }
   return updates
@@ -853,10 +877,10 @@ async function stageOfficial(official, store) {
   }
 }
 
-async function deliverOfficial(store, webhook, destination, legacy, fetcher, now, signals, bot) {
+async function deliverOfficial(store, webhook, destination, legacy, fetcher, now, signals, bot, env) {
   let updates = 0
   const issues = []
-  const queue = await store.list({ prefix: 'blizzardInbox:', limit: INBOX_SCAN_SIZE })
+  const queue = await readInboxPage(store, 'blizzardInbox')
   // When both versions arrive together, try the consolidated hotfix first.
   const records = [...queue.values()].sort((a, b) => Number(a.entry.kind === 'standalone') -
     Number(b.entry.kind === 'standalone') || a.entry.date - b.entry.date)
@@ -873,6 +897,13 @@ async function deliverOfficial(store, webhook, destination, legacy, fetcher, now
     if (state?.botOwner && state.botOwner !== bot?.id) {
       signals.deferred = true
       continue
+    }
+    // A changed launch date also applies to previously queued, unsent items.
+    // Pending recovery and edits keep their sender even outside the discovery window.
+    if (!state?.ids?.length && !state?.retryFromSnapshot) {
+      const cutoff = Date.parse(env.BLIZZARD_PUBLISH_SINCE)
+      const since = entry.kind === 'standalone' ? Math.max(cutoff, Date.parse(env.BLIZZARD_STANDALONE_SINCE)) : cutoff
+      if (!(entry.date >= since && entry.date < now)) continue
     }
     const post = officialPostKey(entry.link)
     const coverage = await store.get('blizzardCoverage:' + post)
@@ -895,8 +926,9 @@ async function deliverOfficial(store, webhook, destination, legacy, fetcher, now
       provenance: 'official', official: [entry.link],
       sections: entry.summary ? [{ key: 'general', title: 'Обновление', lines: [entry.summary] }] : [],
     }
+    const owner = patchDestination(destination, bot, state, entry.date)
+    if (signals.unavailableSender === owner.hookId) continue
     try {
-      const owner = patchDestination(destination, bot, state, entry.date)
       if (await publish(record, article, formatPatch(entry, article), store, webhook, owner, legacy, fetcher)) {
         updates++
       }
@@ -908,7 +940,7 @@ async function deliverOfficial(store, webhook, destination, legacy, fetcher, now
       }
       if (await store.get(inboxKey)) await store.delete(inboxKey)
     } catch (error) {
-      if (error instanceof RequestBudgetError || discordUnavailable(error)) throw error
+      if (error instanceof RequestBudgetError || stopDelivery(error, owner.hookId, bot, now, signals)) throw error
       if ((rejectedPayload(error) || transientDiscordFailure(error)) && !(await store.get(key))?.pending) {
         record.deliveryRetryAt = now + ITEM_RETRY_DELAY
         await store.put(inboxKey, record)
@@ -974,6 +1006,7 @@ export async function sync(env, store, transport = (url, options) => fetch(url, 
   const officialEnabled = Boolean(env.BLIZZARD_PUBLISH_SINCE && !env.ONLY_GUID)
   const readSource = sourceReader(officialEnabled ? MAX_SOURCE_RUN_BYTES - MAX_OFFICIAL_RUN_BYTES : MAX_SOURCE_RUN_BYTES)
   const { entries, upstreamError, blocked, deferred } = await inbox(env, store, cutoff, now, fetcher, readSource)
+  delete signals.unavailableSender
   signals.blocked = blocked
   signals.deferred = deferred
   const destination = { hookId: webhook.split('/').at(-2), channelId: env.DISCORD_CHANNEL_ID }
@@ -1024,7 +1057,7 @@ export async function sync(env, store, transport = (url, options) => fetch(url, 
     try {
       await recover(env.DISCORD_RECOVERY, store, webhook, destination, legacy, fetcher, bot)
     } catch (error) {
-      if (discordUnavailable(error)) throw error
+      if (stopDelivery(error, error.recoveryOwnerId, bot, now, signals)) throw error
       recoveryError = error
       console.warn('ForeverChanges recovery requires attention', { message: error.message })
     }
@@ -1038,7 +1071,7 @@ export async function sync(env, store, transport = (url, options) => fetch(url, 
     }
     if (officialEnabled) {
       try {
-        updates += await deliverOfficial(store, webhook, destination, legacy, fetcher, now, signals, bot)
+        updates += await deliverOfficial(store, webhook, destination, legacy, fetcher, now, signals, bot, env)
       } catch (error) {
         if (discordUnavailable(error)) throw error
         if (error instanceof RequestBudgetError) signals.deferred = true

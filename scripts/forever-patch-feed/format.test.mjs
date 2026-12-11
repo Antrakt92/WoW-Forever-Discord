@@ -506,3 +506,8 @@ test('removes invisible controls before compact delivery and preserves whitespac
   assert.ok(!descriptions.includes(control))
   assert.ok(payloads.every(payload => Buffer.byteLength(JSON.stringify(payload)) <= 6500))
 })
+
+test('Russian punctuation, narrow spaces, and typographical signs render as text in class notes', () => {
+  const parsed = article('<section data-class="mage"><h3>Маг</h3><ul><li>&laquo;Огонь&raquo; &mdash; &minus;15&thinsp;%, 1&ndash;2&nbsp;сек. &times; 3&hellip;</li></ul></section>')
+  assert.equal(parsed.sections[0].lines[0], '«Огонь» — −15%, 1–2 сек. × 3…')
+})
