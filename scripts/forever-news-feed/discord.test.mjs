@@ -26,12 +26,12 @@ test('a real RSS-shaped article produces one quiet card with article details and
   const input = '<rss><channel><item><title>Weekly Raid Lockouts</title>' +
     '<link>https://www.wowhead.com/news=384084/story</link><pubDate>Fri, 04 Dec 2026 19:56:00 GMT</pubDate>' +
     '<description>Raids have weekly lockouts.</description><media:content url="' + banner + '" medium="image"/>' +
-    '<content:encoded><![CDATA[<p>All EU raids reset on Wednesdays at 04:00 GMT.<br>' +
+    '<content:encoded><![CDATA[<p>All EU raids reset on Wednesdays at 04:00 GMT. Hyjal Summit takes 20 players, Onyxia takes 40 players and the underground raid takes 10 players. It has eight bosses. Onyxia requires an amulet.<br>' +
     '[url=https://www.wowhead.com/news=384084]More info[/url]]]></content:encoded></item></channel></rss>'
   const ai = { run: async (_model, prompt) => {
     assert.deepEqual(JSON.parse(prompt.messages[1].content), {
       headline: 'Weekly Raid Lockouts', context: 'Raids have weekly lockouts.',
-      article: 'All EU raids reset on Wednesdays at 04:00 GMT.\nMore info',
+      article: 'All EU raids reset on Wednesdays at 04:00 GMT. Hyjal Summit takes 20 players, Onyxia takes 40 players and the underground raid takes 10 players. It has eight bosses. Onyxia requires an amulet.\nMore info',
     })
     return { response: article('384084').title + '\n' + lead + '\n' +
       points.map(point => '- ' + point).join('\n') + '\n- @everyone https://bad.example' }

@@ -1,5 +1,6 @@
 export const PENDING_ALERT = 'alert:pending:'
 const HEALTH = 'alert:health'
+const NEWS_HEALTH = 'alert:news'
 const THRESHOLD = 3
 const PENDING_PER_ALERT = 5
 
@@ -37,11 +38,14 @@ async function indexedPending(store) {
   return pending
 }
 
-function alertPayload({ pending, streak, failures, smoke, guildId, channelId }) {
+function alertPayload({ pending, streak, failures, smoke, guildId, channelId, news }) {
+  const warning = news === 'stale' ? 'Проверка новостей Wowhead не отвечает больше 30 минут. Проверьте журнал Cloudflare.' :
+    news === 'blocked' ? 'Публикация новостей Wowhead требует проверки. Сверьте журнал Cloudflare с последними сообщениями в канале перед повторной отправкой.' :
+    `Рассылка не прошла ${failures} проверки подряд. Подробности есть в журнале Cloudflare.`
   const lines = smoke
     ? ['Тест служебного сигнала. Вебхук офицерского чата подключён.']
     : [
-      ...(streak ? [`Рассылка не прошла ${failures} проверки подряд. Подробности есть в журнале Cloudflare.`] : []),
+      ...(streak ? [warning] : []),
       ...(pending.length
         ? ['Discord мог принять сообщение, но не подтвердил отправку. Сверьте канал перед повтором.',
           ...pending.map(({ guid, part }) => `• \`${guid.length > 200 ? guid.slice(0, 199) + '…' : guid}\` — часть ${part}`)]
@@ -60,23 +64,27 @@ function alertPayload({ pending, streak, failures, smoke, guildId, channelId }) 
 export async function reportHealth(store, outcome, settings, send, now = Date.now()) {
   const started = Date.now()
   const retryAt = seconds => now + (Date.now() - started) + Math.ceil(seconds * 1000)
-  const health = await store.get(HEALTH) ?? { failures: 0 }
+  const key = settings.news ? NEWS_HEALTH : HEALTH
+  const threshold = settings.news ? 1 : THRESHOLD
+  const health = await store.get(key) ?? { failures: 0 }
   const original = JSON.stringify(health)
   // Older versions could reserve the outage alert at the first uncertain delivery.
-  if (health.failures < THRESHOLD) delete health.alerted
-  if (outcome === 'failed') health.failures = Math.min(THRESHOLD, health.failures + 1)
+  if (health.failures < threshold) delete health.alerted
+  if (outcome === 'failed') health.failures = Math.min(threshold, health.failures + 1)
   if (outcome === 'clean') {
     health.failures = 0
     delete health.alerted
   }
   if (health.retryAt && health.retryAt <= now) delete health.retryAt
-  if (original !== JSON.stringify(health)) await store.put(HEALTH, health)
+  if (original !== JSON.stringify(health)) await store.put(key, health)
   if (health.retryAt > now) return
 
-  const pending = await indexedPending(store)
-  const streak = health.failures >= THRESHOLD && !health.alerted
+  const pending = settings.news ? [] : await indexedPending(store)
+  const streak = health.failures >= threshold && !health.alerted
   const smoke = !pending.length && !streak && settings.smoke && health.smoke !== settings.smoke
   if (!pending.length && !streak && !smoke) return
+  // Both feeds share one webhook. A rate limit from either applies to both.
+  if ((await store.get(settings.news ? HEALTH : NEWS_HEALTH))?.retryAt > now) return
 
   const payload = alertPayload({ ...settings, pending, streak, failures: health.failures, smoke })
   const unreserved = { ...health }
@@ -86,7 +94,7 @@ export async function reportHealth(store, outcome, settings, send, now = Date.no
       const writes = {}
       if (streak) health.alerted = true
       if (smoke) health.smoke = settings.smoke
-      writes[HEALTH] = health
+      writes[key] = health
       for (const event of pending) {
         writes['patch:' + event.guid] = { ...event.state, pendingAlerted: true }
       }
@@ -95,16 +103,27 @@ export async function reportHealth(store, outcome, settings, send, now = Date.no
     })
   } catch (error) {
     if (reserved && error.definitive) {
-      const writes = { [HEALTH]: unreserved }
-      if (error.retryAfter > 0) writes[HEALTH].retryAt = retryAt(error.retryAfter)
+      const writes = { [key]: unreserved }
+      if (error.retryAfter > 0) writes[key].retryAt = retryAt(error.retryAfter)
       for (const event of pending) writes['patch:' + event.guid] = event.state
       await store.put(writes)
     } else if (!reserved && error.retryAfter > 0) {
-      await store.put(HEALTH, { ...health, retryAt: retryAt(error.retryAfter) })
+      await store.put(key, { ...health, retryAt: retryAt(error.retryAfter) })
     }
     throw error
   }
   // An ambiguous POST leaves the index for housekeeping on the following tick.
   await Promise.all(pending.map(event => store.delete(event.key)))
   return smoke ? 'test' : pending.length ? 'pending' : 'failed-checks'
+}
+
+// Absence of new articles is normal. Only monitor the private sync heartbeat.
+export async function reportNewsHealth(store, env, send, now) {
+  if (env.DISCORD_NEWS_HEALTH !== 'true' || env.GUILD_CATALOG !== 'true') return
+  const beat = await store.get('guild:news')
+  if (!Number.isFinite(beat?.at)) return
+  const news = now - beat.at > 30 * 60_000 ? 'stale' : beat.blocked === true ? 'blocked' : 'healthy'
+  return reportHealth(store, news === 'healthy' ? 'clean' : 'failed', {
+    news, channelId: env.DISCORD_NEWS_CHANNEL_ID, guildId: env.DISCORD_ALERT_GUILD_ID,
+  }, send, now)
 }

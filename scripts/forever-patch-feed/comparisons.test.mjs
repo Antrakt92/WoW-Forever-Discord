@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { comparisonLine, comparisonTags } from './comparisons.mjs'
+import { comparisonLine, comparisonTags, spellRanks } from './comparisons.mjs'
 
 const render = (text, key = 'mage') => comparisonLine(text, value => value, key)
 const ranks = 'Данные игры · Лед: Ледяная преграда: Поглощает больше урона на рангах 1–3: ' +
@@ -14,6 +14,19 @@ test('rank cards show the relative gain from the original amount, retaining the 
   assert.ok(output.includes('🟢 Ранг 3 — 762 → **838** ед. (+9,97%)'))
   assert.ok(output.endsWith(ranks.slice(ranks.indexOf('4-й ранг'))))
   assert.deepEqual(comparisonTags([ranks]), ['buff'])
+})
+
+test('compact spell blocks keep conditions and distinguish game data from published notes', () => {
+  const ability = { name: 'Ледяная преграда' }
+  const card = (line, abilities = [ability]) => spellRanks(line, 'mage', abilities, x => x, false)
+  assert.match(card(ranks), /Ледяная преграда\*\* · Лед · Данные игры\nПоглощение урона/u)
+  assert.match(card(ranks), /Ранг 4 — 901 без изменений\nБонус к урону от магии льда по-прежнему 15%, плюс 5%, пока держится щит\./u)
+  assert.equal(card(ranks, [ability, ability]), undefined)
+  assert.equal(card(ranks, [{ name: 'преграда' }]), undefined)
+  assert.equal(card(ranks.replace('740 вместо 617', '600 вместо 617')), undefined)
+  assert.equal(card(ranks.replace('ед.', 'сек.')), undefined)
+  assert.equal(card(ranks.replace('больше', 'меньше')), undefined)
+  assert.match(card(ranks.replace('4-й', '3-й')), /3-й ранг по-прежнему/u)
 })
 
 test('sparse ranks use explicit ordinal numbers and rates without filling in the missing ranks', () => {

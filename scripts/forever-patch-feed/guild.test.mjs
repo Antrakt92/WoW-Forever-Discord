@@ -46,6 +46,21 @@ test('linking needs exact post and a confirmed receipt, revoked coverage is not 
   }
 })
 
+test('news heartbeat accepts an empty feed and only a boolean blocked flag from the configured channel', async () => {
+  const { news, store } = setup()
+  const beat = (blocked, channelId = channel) => news.NEWS_PUBLISHER.fetch('https://guild.internal/news', {
+    method: 'POST', body: JSON.stringify({ channelId, blocked, items: [] }),
+  })
+  assert.equal((await beat(true)).status, 200)
+  assert.ok(store.get('guild:news').at > 0)
+  assert.equal(store.get('guild:news').blocked, true)
+  assert.equal((await beat(false, patch)).status, 403)
+  assert.equal((await beat('false')).status, 403)
+  assert.equal(store.get('guild:news').blocked, true)
+  assert.equal((await beat(false)).status, 200)
+  assert.equal(store.get('guild:news').blocked, false)
+})
+
 test('filters and index rely on delivered messages only and ignore foreign channels', async () => {
   const { store, env, news, cmd } = setup()
   store.put('patch:foo',{hash:'ok',ids:[message]})

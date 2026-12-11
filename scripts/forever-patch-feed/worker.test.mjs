@@ -560,6 +560,49 @@ test('officer Retry-After starts after main work and the officer rejection', asy
   assert.equal(worker.alertCalls.length, 2)
 })
 
+const newsHealth = { EXISTING_GUID: guid, GUILD_CATALOG: 'true', DISCORD_NEWS_HEALTH: 'true', DISCORD_NEWS_CHANNEL_ID: '104' }
+
+test('officer news signal distinguishes a quiet feed, lost heartbeat and a blocked delivery', async t => {
+  t.mock.method(Date, 'now', () => week)
+  const worker = harness()
+  await worker.monitored(newsHealth)
+  worker.data.set('guild:news', { items: [], at: week, blocked: false })
+  const boundary = week + 30 * 60_000
+  await worker.monitored(newsHealth, boundary)
+  assert.equal(worker.alertCalls.length, 0)
+  await worker.monitored(newsHealth, boundary + 1)
+  await worker.monitored(newsHealth, boundary + 2)
+  assert.equal(worker.alertCalls.length, 1)
+  const [notice] = worker.alertCalls
+  assert.match(notice.content, /Wowhead.*30 минут.*\nhttps:\/\/discord.com\/channels\/103\/104$/)
+  assert.deepEqual(notice.allowed_mentions, { parse: [] })
+  assert.equal(notice.flags, 4100)
+  worker.data.set('guild:news', { at: boundary, blocked: false })
+  await worker.monitored(newsHealth, boundary + 3)
+  worker.data.set('guild:news', { at: boundary, blocked: true })
+  await worker.monitored(newsHealth, boundary + 4)
+  await worker.monitored(newsHealth, boundary + 5)
+  assert.equal(worker.alertCalls.length, 2)
+  assert.match(worker.alertCalls[1].content, /Публикация новостей Wowhead/)
+  assert.equal(worker.data.get('alert:health')?.alerted, undefined)
+})
+
+test('news officer retry shares webhook cooldown but leaves patch reservations alone', async t => {
+  t.mock.method(Date, 'now', () => week)
+  const worker = harness()
+  worker.data.set('guild:news', { at: week, blocked: true })
+  worker.onAlert(() => Response.json({ retry_after: 60 }, { status: 429 }))
+  await worker.monitored(newsHealth)
+  worker.onAlert(() => message('345', null, alertEnv.DISCORD_ALERT_CHANNEL_ID, '7654321'))
+  const config = { ...newsHealth, DISCORD_ALERT_TEST: 'smoke-test' }
+  await worker.monitored(config, week + 59_999)
+  assert.equal(worker.alertCalls.length, 1)
+  await worker.monitored(config, week + 60_000)
+  assert.equal(worker.alertCalls.length, 3)
+  assert.match(worker.alertCalls[1].content, /Тест служебного сигнала/)
+  assert.match(worker.alertCalls[2].content, /Wowhead/)
+})
+
 test('a mismatched officer webhook never posts, and a quiet smoke check is sent once after fixing it', async () => {
   const worker = harness()
   const config = { EXISTING_GUID: guid, DISCORD_ALERT_TEST: 'smoke-test' }
@@ -1481,6 +1524,94 @@ test('long changes are preserved across Discord messages within its caps', () =>
   }
   assert.equal(descriptions.join('\n').match(/Эффект \d+ /g).length, lines.length)
 })
+function fallbackHarness() {
+  const { store, fetcher, alertCalls, setPage, setFeed } = harness()
+  const channel = '900000000000000002', guild = '900000000000000001', bot = '900000000000000010'
+  const config = { ...env, ...alertEnv, DISCORD_CHANNEL_ID: channel, DISCORD_GUILD_ID: guild, DISCORD_BOT_ID: bot,
+    DISCORD_BOT_TOKEN: 'test', DISCORD_BOT_FROM: new Date(week - 120000).toISOString(), DISCORD_WEBHOOK_FALLBACK: 'true' }
+  const channelUrl = 'https://discord.com/api/v10/channels/' + channel
+  const calls = []
+  const send = ({ fail = 'channel', code = 50001, status = 403, server = guild } = {}) => async (url, options) => {
+    const deny = () => Response.json({ code }, { status })
+    if (url.startsWith(webhook)) {
+      assert.equal(options.headers.Authorization, undefined)
+      calls.push('hook ' + options.method)
+      if (url === webhook) return Response.json({ id: webhookId, channel_id: channel, guild_id: server })
+      if (fail === 'hook') return deny()
+      return message('12345678901', null, channel)
+    }
+    if (url === channelUrl || url === channelUrl + '/messages' || url.endsWith('/users/@me')) {
+      assert.equal(options.headers.Authorization, 'Bot test')
+      if (url.endsWith('/users/@me')) return fail === 'identity' ? deny() : Response.json({ id: bot, bot: true })
+      if (url === channelUrl) return fail === 'channel' || fail === 'hook' ? deny() :
+        Response.json({ id: channel, guild_id: guild, type: 0 })
+      calls.push('bot ' + options.method)
+      if (fail === 'send') return deny()
+      return Response.json({ id: '12345678902', channel_id: channel, author: { id: bot, bot: true } })
+    }
+    return fetcher(url, options)
+  }
+  return { config, store, calls, alertCalls, send, setFeed, setPage, bot }
+}
+
+test('a missing channel falls back only to a verified same-guild webhook and retains the receipt after recovery', async () => {
+  const { config, store, calls, alertCalls, send, setPage } = fallbackHarness()
+  for (let i = 0; i < 3; i++) assert.equal(await syncWithAlerts(config, store, send(), week + i), i ? 0 : 1)
+  assert.equal(alertCalls.length, 1)
+  assert.equal((await store.get('patch:' + guid)).hookId, webhookId)
+  setPage(article('Исправлен эффект.'))
+  await syncWithAlerts(config, store, send({ fail: '' }), week + 5)
+  assert.deepEqual(calls.filter(c => !c.endsWith('GET')), ['hook POST', 'hook PATCH'])
+})
+
+test('fallback never switches bot-owned, partial, recovery or pending records to the webhook', async () => {
+  for (const previous of [{ ids: ['777'], hash: 'receipt' }, { ids: ['777'] },
+    { ids: [], pending: 1 }, { ids: [], retryFromSnapshot: true }]) {
+    const { config, store, calls, bot, send } = fallbackHarness()
+    const saved = { ...previous, hookId: bot, botOwner: bot }
+    await store.put('patch:' + guid, saved)
+    if (previous.pending) config.DISCORD_RECOVERY = JSON.stringify({ guid, id: 'recover', part: 1, action: 'retry' })
+    await sync(config, store, send(), week)
+    assert.deepEqual(calls, ['hook GET'])
+    assert.deepEqual(await store.get('patch:' + guid), saved)
+  }
+})
+
+test('fallback can send a new patch beside a deferred bot edit, without adopting an uncertain webhook response', async () => {
+  const { config, store, calls, send, setFeed, setPage, bot } = fallbackHarness()
+  await sync(config, store, send({ fail: '' }), week)
+  const original = await store.get('patch:' + guid)
+  assert.equal(original.hookId, bot)
+  const second = 'hotfix-2026-12-01-later'
+  setFeed(item() + item(second, new Date(Date.parse(day) + 10_000).toUTCString()))
+  setPage(article('Дополнение.') + entry(second, '<p>Новый патч.</p>'))
+  await assert.rejects(sync(config, store, send({ fail: 'hook', status: 403 }), week + 1), /403/)
+  const missingReply = send()
+  const transport = async (url, options) => {
+    const result = await missingReply(url, options)
+    if (url === webhook + '?wait=true') throw new Error('dropped')
+    return result
+  }
+  await assert.rejects(sync(config, store, transport, week + 2), /connection failed/)
+  const newKey = 'patch:foreverchanges-' + second
+  assert.equal((await store.get(newKey)).pending, 1)
+  assert.deepEqual(await store.get('patch:' + guid), original)
+  setPage(article() + entry(second, '<p>Новый патч.</p>'))
+  await sync(config, store, send({ fail: '' }), week + 3)
+  assert.equal((await store.get(newKey)).hookId, webhookId)
+  assert.equal((await store.get(newKey)).pending, 1)
+  assert.deepEqual(calls.filter(c => !c.endsWith('GET')), ['bot POST', 'hook POST', 'hook POST'])
+})
+
+test('fallback fails closed outside explicit channel preflight and never follows a bot write', async () => {
+  for (const issue of [{ disabled: true }, { fail: 'identity' }, { server: '123' }, { code: 50013 }, { status: 429 }, { fail: 'send' }]) {
+    const { config, store, calls, send } = fallbackHarness()
+    if (issue.disabled) delete config.DISCORD_WEBHOOK_FALLBACK
+    await assert.rejects(sync(config, store, send(issue), week), /HTTP|guild/)
+    assert.deepEqual(calls.filter(c => !c.endsWith('GET')), issue.fail === 'send' ? ['bot POST'] : [])
+  }
+})
+
 test('new patches use the bot while existing webhook posts keep their editor', async () => {
   const { store, fetcher, setFeed, setPage } = harness()
   const channel = '900000000000000005'

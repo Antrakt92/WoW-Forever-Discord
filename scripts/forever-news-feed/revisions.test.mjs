@@ -1,0 +1,204 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { newsCard, publishNews, refreshPublishedNews, reviseNewsCard } from './discord.mjs'
+import { runNewsCycle } from './worker.mjs'
+import { application, guild, newsChannel, patchChannel, publishRequest } from '../forever-spell-icons/publisher.mjs'
+
+const now = Date.parse('2026-01-03T00:00:00Z')
+const start = '2026-01-01T00:00:00Z'
+const hook = '123456789012345678'
+const messageId = '123456789012345679'
+const env = { DISCORD_PUBLISH_SINCE: start, DISCORD_CHANNEL_ID: newsChannel,
+  DISCORD_NEWS_WEBHOOK: 'https://discord.com/api/webhooks/' + hook + '/fixture' }
+const botEnv = { DISCORD_BOT_FROM: start, DISCORD_BOT_ID: application, DISCORD_GUILD_ID: guild }
+const privateEnv = { ...botEnv, DISCORD_BOT_TOKEN: 'test', DISCORD_CHANNEL_ID: patchChannel }
+const article = { id: '1', date: now - 1000, title: 'Время открытия рейда', description: 'Рейд откроется в среду.',
+  sourceHash: 'first', image: 'https://wow.zamimg.com/uploads/blog/images/1.jpg' }
+const revised = { title: 'Открытие рейда перенесли на пятницу', description: 'В среду откроется только подземелье.' }
+
+async function fixture(useBot = false) {
+  const data = new Map()
+  const storage = {
+    async get(k) { return structuredClone(data.get(k)) },
+    async put(k, v) { data.set(k, structuredClone(v)) },
+  }
+  const state = { published: [article], queue: [], receipts: [article.id], attempts: 0 }
+  await storage.put('news', state)
+  const log = { writes: [], reads: [], ai: 0 }
+  const fetcher = async (url, opts) => {
+    if (url.endsWith('/users/@me')) return Response.json({ id: application, bot: true })
+    if (url.endsWith('/channels/' + newsChannel)) return Response.json({ id: newsChannel, guild_id: guild, type: 0 })
+    if (url.endsWith('/fixture')) return Response.json({ id: hook, channel_id: newsChannel })
+    if (opts.method === 'GET') {
+      log.reads.push(url)
+      return log.read?.() ?? Response.json(log.message)
+    }
+    const body = JSON.parse(opts.body)
+    log.writes.push({ method: opts.method, body, url })
+    log.message = { id: messageId, channel_id: newsChannel, embeds: body.embeds,
+      ...(useBot ? { author: { id: application, bot: true } } : { webhook_id: hook }) }
+    return log.respond?.() ?? Response.json(log.message)
+  }
+  const config = useBot ? { ...env, ...botEnv, NEWS_PUBLISHER: {
+    fetch: (url, opts) => publishRequest(new Request(url, opts), privateEnv, fetcher),
+  } } : { ...env }
+  await publishNews(storage, config, [article], fetcher, now)
+  const source = { id: article.id, title: 'Raid postponed', date: article.date, body: 'Friday instead of Wednesday' }
+  const sources = new Map([[article.id, source]])
+  const opts = { now, fetcher, sourceHash: async () => 'second',
+    translate: async () => { log.ai++; return { translation: revised } } }
+  const run = (updates = {}) => refreshPublishedNews(storage, config, state, sources, { ...opts, ...updates })
+  return { storage, log, config, run, sources, source, state, fetcher }
+}
+
+for (const bot of [true, false]) {
+  const name = bot ? 'private publisher' : 'legacy webhook'
+  test(name + ' edits only its own message and confirms the amended news before replacing the feed', async () => {
+    const { run, log, storage, state, config } = await fixture(bot)
+    if (!bot) Object.assign(config, botEnv)
+    log.message.embeds[0].timestamp = new Date(article.date).toISOString().replace('Z', '000+00:00')
+    log.message.embeds[0].image.width = 1200
+    assert.equal(await run(), true)
+    assert.equal((await storage.get('news')).published[0].title, revised.title)
+    assert.equal(state.published[0].image, article.image)
+    assert.equal((await storage.get('discord-news')).newsEdit, undefined)
+    await run()
+    assert.equal(log.ai, 1)
+    assert.deepEqual(log.writes.map(w => w.method), ['POST', 'PATCH'])
+    const { body, url } = log.writes[1]
+    assert.ok(url.endsWith('/messages/' + messageId))
+    assert.equal(url.includes('/webhooks/'), !bot)
+    assert.deepEqual(body.allowed_mentions, { parse: [] })
+    assert.deepEqual(Object.keys(body).sort(), ['allowed_mentions', 'embeds'])
+    assert.equal(body.embeds[0].url, newsCard(article).embeds[0].url)
+  })
+
+  test(name + ' verifies a lost edit response without another translation, post or edit', async () => {
+    const { log, run, state } = await fixture(bot)
+    log.respond = () => { throw Error('disconnect') }
+    assert.equal(await run(), false)
+    assert.equal(state.published[0].title, article.title)
+    await run()
+    assert.equal(log.reads.length, 1)
+    assert.equal(await run({ now: now + 300000 }), true)
+    assert.equal(log.ai, 1)
+    assert.equal(log.reads.length, 2)
+    assert.deepEqual(log.writes.map(w => w.method), ['POST', 'PATCH'])
+  })
+
+  test(name + ' refuses another sender, changed content, destination, ID or article', async () => {
+    for (const change of [{ id: hook }, { channel_id: patchChannel }, { content: 'edited' },
+      bot ? { webhook_id: hook } : { webhook_id: messageId },
+      { embeds: [{ ...newsCard(article).embeds[0], description: 'Вручную' }] },
+      { embeds: [{ ...newsCard(article).embeds[0], url: 'https://www.wowhead.com/forever/ru/news/2' }] }]) {
+      const { run, log, state } = await fixture(bot)
+      Object.assign(log.message, change)
+      assert.equal(await run(), false)
+      assert.equal(log.writes.length, 1)
+      assert.equal(state.published[0].title, article.title)
+    }
+  })
+}
+
+test('no revisions for stale, excluded, unsourced, unchanged or queued stories', async () => {
+  const { config, run, log, sources, source, storage } = await fixture()
+  await run({ now: now + 48 * 3600000 })
+  await run({ sourceHash: () => 'first' })
+  config.DISCORD_EXISTING_IDS = '1'
+  await run()
+  delete config.DISCORD_EXISTING_IDS
+  sources.clear()
+  await run()
+  sources.set(article.id, { ...source, body: '' })
+  await run()
+  sources.set(article.id, { ...source, date: now + 1 })
+  await run()
+  sources.set(article.id, source)
+  const delivery = await storage.get('discord-news')
+  delivery.queue['2'] = { sending: true }
+  await storage.put('discord-news', delivery)
+  await run()
+  assert.equal(log.ai, 0)
+  assert.equal(log.writes.length, 1)
+})
+
+test('a removed sender never spends translation quota or routes edits to a replacement', async () => {
+  for (const bot of [true, false]) {
+    const { run, log, config } = await fixture(bot)
+    if (bot) delete config.DISCORD_BOT_FROM
+    else config.DISCORD_NEWS_WEBHOOK = config.DISCORD_NEWS_WEBHOOK.replace(hook, messageId)
+    await run()
+    assert.equal(log.ai, 0)
+    assert.equal(log.writes.length, 1)
+  }
+})
+
+test('legacy corrections require a precise baseline and do not touch unknown receipts by default', async () => {
+  const { config, storage, run, log, state, fetcher } = await fixture(true)
+  const delivery = await storage.get('discord-news')
+  delivery.receipts[article.id] = { messageId, at: now }
+  await storage.put('discord-news', delivery)
+  await run()
+  assert.equal(log.ai, 0)
+  assert.equal(await reviseNewsCard(storage, config, state, article, { ...article, ...revised },
+    { now, fetcher, senderId: application, previousCard: newsCard(article) }), true)
+  assert.deepEqual(log.writes.map(w => w.method), ['POST', 'PATCH'])
+})
+
+test('rate limiting on reads pauses both delivery and edits', async () => {
+  const { log, storage, run } = await fixture(true)
+  log.read = () => Response.json({ retry_after: 800 }, { status: 429 })
+  assert.equal(await run(), false)
+  assert.equal((await storage.get('discord-news')).retryAt, now + 800000)
+  await run({ now: now + 600000 })
+  assert.equal(log.reads.length, 1)
+  assert.equal(log.writes.length, 1)
+})
+
+test('publisher denies invalid edit requests before any Discord call', async () => {
+  const path = 'https://publisher.internal/channels/' + newsChannel + '/messages/'
+  const card = newsCard(article)
+  const body = { ...card, previousHash: '0'.repeat(64) }
+  for (const [url, payload, config] of [[path, body], [path + messageId, card], [path + messageId, { ...body, embeds: [] }],
+    [path + messageId, body, { ...privateEnv, DISCORD_BOT_FROM: '2999-01-01T00:00:00Z' }]]) {
+    const response = await publishRequest(new Request(url, { method: 'PATCH', body: JSON.stringify(payload) }),
+      config ?? privateEnv, () => assert.fail('Unexpected Discord call'))
+    assert.ok(response.status >= 400)
+  }
+})
+
+test('a revised live feed item consumes one translation and an existing receipt, with no repost', async () => {
+  const { storage, log, config, fetcher } = await fixture(true)
+  let calls = 0
+  config.AI = { run: async () => {
+    calls++
+    return { response: revised.title + '\n' + revised.description + '\n- Рейд откроется в пятницу.' }
+  } }
+  config.PUBLISH_SINCE = start
+  const transport = (url, opts) => url === 'https://www.wowhead.com/news/rss/forever'
+    ? new Response('<rss><channel><item><title>Raid postponed to Friday</title>' +
+      '<link>https://www.wowhead.com/news=1/story</link><pubDate>' + new Date(article.date).toUTCString() +
+      '</pubDate><content:encoded><![CDATA[<p>On Wednesday only the dungeon opens. Raid opens Friday.</p>]]>' +
+      '</content:encoded></item></channel></rss>')
+    : fetcher(url, opts)
+  let commit = 0
+  storage.transaction = async fn => { commit++; return fn(storage) }
+  for (const tick of [now, now + 300000]) {
+    const cycle = await runNewsCycle(storage, config, transport, tick, () => tick)
+    assert.deepEqual(cycle.discord, { sent: 0, queued: 0, uncertain: 0 })
+  }
+  assert.equal(commit, 1)
+  assert.equal(calls, 1)
+  assert.equal((await storage.get('news')).published[0].title, revised.title)
+  assert.equal((await storage.get('news')).attempts, 1)
+  assert.deepEqual(log.writes.map(w => w.method), ['POST', 'PATCH'])
+})
+
+test('invalid translation cannot replace a delivered card and retries are bounded', async () => {
+  const { run, log, state } = await fixture(true)
+  await run({ translate: async () => ({ translation: revised, needsReview: true }) })
+  await run({ now: now + 300000 })
+  assert.equal(log.ai, 0)
+  assert.equal(log.reads.length, 0)
+  assert.equal(state.published[0].title, article.title)
+})

@@ -6,7 +6,7 @@ import { emojiRegistry, resolveEmojis } from '../forever-spell-icons/registry.mj
 export { SpellEmojis } from '../forever-spell-icons/registry.mjs'
 import { destinationVerified, discordBot, messageAuthor, publicationEndpoints } from '../forever-spell-icons/discord-bot.mjs'
 import { articleIndex, extractArticle, FEED, formatPatch, isPatchGuid, NOTES, readArticle, readFeed, SITE } from './format.mjs'
-import { clearPending, PENDING_ALERT, reportHealth, savePending } from './alerts.mjs'
+import { clearPending, PENDING_ALERT, reportHealth, reportNewsHealth, savePending } from './alerts.mjs'
 import { isOfficialGuid, mechanicsCovered, officialPostKey, readOfficialHotfixes } from './official.mjs'
 
 const RECHECK_AGE = 14 * 24 * 60 * 60 * 1000
@@ -109,7 +109,7 @@ function discordUnavailable(error) {
 // leave the independently verified active sender available for new cards.
 function stopDelivery(error, ownerId, bot, now, signals) {
   if (!discordUnavailable(error)) return false
-  if (!bot || !ownerId || error.status === 429 || (ownerId === bot.id) === (now >= bot.from)) return true
+  if (!bot || bot.unavailable || !ownerId || error.status === 429 || (ownerId === bot.id) === (now >= bot.from)) return true
   signals.unavailableSender = ownerId
   return false
 }
@@ -266,7 +266,10 @@ async function recover(command, store, webhook, destination, legacy, fetcher, bo
   }
   const key = 'patch:' + guid
   const state = await store.get(key)
-  if (bot && state?.hookId === bot.id) destination = { ...destination, bot, hookId: bot.id }
+  if (bot && state?.hookId === bot.id) {
+    if (bot.unavailable) return
+    destination = { ...destination, bot, hookId: bot.id }
+  }
   if (state?.pending !== part || state.ids.length !== part - 1 ||
       (state.hookId ?? legacy.hookId) !== destination.hookId) {
     throw new Error('Recovery does not match pending delivery on this webhook')
@@ -591,7 +594,8 @@ function archiveSearch(mainHtml, fetcher, readSource) {
 }
 
 function patchDestination(destination, bot, state, date) {
-  if (bot && (state?.hookId === bot.id || !state?.ids?.length && !state?.pending && !state?.retryFromSnapshot && date >= bot.from)) {
+  if (bot && (state?.hookId === bot.id || !bot.unavailable && !state?.ids?.length &&
+      !state?.pending && !state?.retryFromSnapshot && date >= bot.from)) {
     return { ...destination, hookId: bot.id, bot }
   }
   return destination
@@ -1043,7 +1047,7 @@ export async function sync(env, store, transport = (url, options) => fetch(url, 
     }
   }
   const activeDestination = bot && now >= bot.from ? { ...destination, bot, hookId: bot.id } : destination
-  const retryKey = 'discordRetry:' + activeDestination.hookId
+  let retryKey = 'discordRetry:' + activeDestination.hookId
   const waitUntil = await store.get(retryKey)
   if (waitUntil > now) {
     signals.deferred = true
@@ -1055,7 +1059,22 @@ export async function sync(env, store, transport = (url, options) => fetch(url, 
   }
   if (waitUntil) await store.delete(retryKey)
   try {
-    await validateDestination(fetcher, webhook, activeDestination)
+    try {
+      await validateDestination(fetcher, webhook, activeDestination)
+    } catch (error) {
+      // Only a definitive missing-access response to the channel GET can switch a new delivery.
+      // Keep the bot identity available for existing receipts and defer its edits and recovery.
+      if (env.DISCORD_WEBHOOK_FALLBACK !== 'true' || !activeDestination.bot?.verified ||
+          !(error instanceof DiscordError) || error.status !== 403 || error.code !== 50001) throw error
+      retryKey = 'discordRetry:' + destination.hookId
+      if ((await store.get(retryKey)) > now) throw error
+      destination.guildId = bot.guildId
+      await validateDestination(fetcher, webhook, destination)
+      bot.unavailable = true
+      signals.unavailableSender = bot.id
+      signals.blocked = true
+      console.warn('Patch bot lost channel access. Using the verified webhook for new patches.')
+    }
     if (previous?.hookId !== destination.hookId || !previous?.channelId) await store.put('destination', destination)
     let recoveryError
     try {
@@ -1111,11 +1130,9 @@ export async function syncWithAlerts(env, store, transport = (url, options) => f
       const smoke = /^[\w-]{1,60}$/.test(env.DISCORD_ALERT_TEST ?? '') ? env.DISCORD_ALERT_TEST : undefined
       if (env.DISCORD_ALERT_TEST && !smoke) console.warn('Invalid DISCORD_ALERT_TEST')
       const outcome = failure || signals.blocked ? 'failed' : signals.deferred ? 'deferred' : 'clean'
-      const sent = await reportHealth(store, outcome, {
-        guildId: env.DISCORD_ALERT_GUILD_ID, channelId: env.DISCORD_CHANNEL_ID, smoke,
-      }, async (payload, reserve) => {
-        if (![alertChannel, env.DISCORD_ALERT_GUILD_ID, env.DISCORD_CHANNEL_ID].every(id => SNOWFLAKE.test(id ?? '')) ||
-            alertChannel === env.DISCORD_CHANNEL_ID) throw new Error('Invalid Discord alert destination')
+      const send = async (payload, reserve, channelId) => {
+        if (![alertChannel, env.DISCORD_ALERT_GUILD_ID, channelId].every(id => SNOWFLAKE.test(id ?? '')) ||
+            alertChannel === channelId) throw new Error('Invalid Discord alert destination')
         const hook = endpoint(env.DISCORD_ALERT_WEBHOOK)
         const destination = { hookId: hook.split('/').at(-2), channelId: alertChannel, guildId: env.DISCORD_ALERT_GUILD_ID }
         await validateDestination(transport, hook, destination)
@@ -1131,8 +1148,14 @@ export async function syncWithAlerts(env, store, transport = (url, options) => f
           }
           throw error
         }
-      }, now + Date.now() - started)
+      }
+      const sent = await reportHealth(store, outcome, {
+        guildId: env.DISCORD_ALERT_GUILD_ID, channelId: env.DISCORD_CHANNEL_ID, smoke,
+      }, (payload, reserve) => send(payload, reserve, env.DISCORD_CHANNEL_ID), now + Date.now() - started)
       if (sent) console.log('ForeverChanges officer alert sent', { kind: sent })
+      const newsSent = await reportNewsHealth(store, env,
+        (payload, reserve) => send(payload, reserve, env.DISCORD_NEWS_CHANNEL_ID), now + Date.now() - started)
+      if (newsSent) console.log('Wowhead officer alert sent', { kind: newsSent })
     } catch (error) {
       console.warn('ForeverChanges officer alert could not be confirmed', { message: error.message })
     }

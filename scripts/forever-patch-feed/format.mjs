@@ -1,5 +1,5 @@
 import { patchStatus } from '../forever-spell-icons/status.mjs'
-import { comparisonLine } from './comparisons.mjs'
+import { comparisonLine, spellRanks } from './comparisons.mjs'
 import { validTexture } from '../forever-spell-icons/spellbook.mjs'
 import { abilityLine } from '../forever-spell-icons/ability-line.mjs'
 
@@ -568,9 +568,20 @@ function bulletText(line, showSpellIcons) {
   return formatted + markdown(line.slice(offset))
 }
 
-function bullets(section, showSpellIcons, abilities, emojis) {
+function bullets(section, showSpellIcons, abilities, emojis, dataOnly) {
   const render = line => emojis ? abilityLine(line, abilities, emojis, markdown) : bulletText(line, showSpellIcons)
-  return section.lines.map(line => '• ' + comparisonLine(line, render, section.key)).join('\n')
+  const blocks = section.lines.map(line => {
+    if (dataOnly && section.key === 'general') {
+      // Keep the build date and observation time distinct from a release date.
+      const source = /^Хотфиксы? к клиенту от (\d{1,2} \p{L}+), (?:впервые замеченный )?в копии хотфиксов игровых миров, которую Raidbots сделал (в|к) (\d\d:\d\d UTC \d{1,2} \p{L}+)\. Blizzard не публиковала к (?:нему|ним) заметок\. (.+)$/u.exec(line)
+      if (source) {
+        return comparisonLine(source[4], render, section.key) + '\n\n' +
+          'Клиент от ' + source[1] + '. Снимок Raidbots ' + source[2] + ' ' + source[3] + '. Заметок Blizzard нет.'
+      }
+    }
+    return spellRanks(line, section.key, abilities, render, dataOnly) ?? '• ' + comparisonLine(line, render, section.key)
+  })
+  return blocks.join(blocks.some(block => block.includes('\n')) ? '\n\n' : '\n')
 }
 
 function size(embed) {
@@ -593,7 +604,7 @@ export function formatPatch(entry, article, byteLimit = Infinity,
   const general = []
   for (const section of sections) {
     const description = bullets(section, showSpellIcons,
-      abilities?.filter(({ id }) => id.startsWith(section.key + '-')), emojis)
+      abilities?.filter(({ id }) => id.startsWith(section.key + '-')), emojis, provenance === 'game-data')
     if (!section.icon) {
       general.push(`**${shorten(markdown(section.title), 256)}**\n${description}`)
       continue
