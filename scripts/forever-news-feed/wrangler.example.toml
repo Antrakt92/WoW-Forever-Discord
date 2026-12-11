@@ -1,0 +1,32 @@
+name = "example-forever-news"
+main = "worker.mjs"
+compatibility_date = "2026-10-01"
+workers_dev = false
+preview_urls = false
+
+[observability]
+enabled = true
+
+[triggers]
+crons = []
+
+[vars]
+PUBLISH_SINCE = "2026-12-01T22:03:49Z"
+DISCORD_CHANNEL_ID = "900000000000000003"
+DISCORD_PUBLISH_SINCE = "2026-12-03T14:00:00Z"
+DISCORD_EXISTING_IDS = ""
+
+[ai]
+binding = "AI"
+
+[[durable_objects.bindings]]
+name = "NEWS"
+class_name = "NewsStore"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["NewsStore"]
+
+[[services]]
+binding = "NEWS_PUBLISHER"
+service = "example-forever-patches"

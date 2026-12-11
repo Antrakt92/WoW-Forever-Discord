@@ -1,0 +1,76 @@
+name = "example-forever-patches"
+main = "worker.mjs"
+compatibility_date = "2026-10-01"
+workers_dev = false
+preview_urls = false
+
+[observability]
+enabled = true
+
+[triggers]
+crons = []
+
+[secrets]
+required = ["DISCORD_WEBHOOK", "DISCORD_ALERT_WEBHOOK", "DISCORD_BOT_TOKEN"]
+
+[vars]
+DISCORD_BOT_ID = "900000000000000010"
+DISCORD_GUILD_ID = "900000000000000001"
+DISCORD_BOT_FROM = ""
+PUBLISH_SINCE = "2026-12-01T00:00:00Z"
+PATCH_EDITORIAL_SINCE = "2026-12-11T00:00:00Z"
+PATCH_SPELL_ICONS_SINCE = "2026-12-11T18:50:00Z"
+BLIZZARD_PUBLISH_SINCE = "2026-12-11T00:00:00Z"
+BLIZZARD_DISCOVER_TOPICS = "true"
+BLIZZARD_STANDALONE_SINCE = "2026-12-11T00:00:00Z"
+EXISTING_GUID = ""
+DISCORD_CHANNEL_ID = "900000000000000005"
+DISCORD_ALERT_CHANNEL_ID = "900000000000000004"
+DISCORD_ALERT_GUILD_ID = "900000000000000001"
+
+[[durable_objects.bindings]]
+name = "PATCH_FEED"
+class_name = "PatchFeed"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PatchFeed"]
+
+[[durable_objects.bindings]]
+name = "SPELL_EMOJIS"
+class_name = "SpellEmojis"
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["SpellEmojis"]
+
+[env.preview.vars]
+DISCORD_BOT_FROM = ""
+DISCORD_BOT_ID = ""
+DISCORD_GUILD_ID = ""
+PUBLISH_SINCE = "2026-12-01T00:00:00Z"
+PATCH_EDITORIAL_SINCE = ""
+PATCH_SPELL_ICONS_SINCE = ""
+BLIZZARD_PUBLISH_SINCE = ""
+BLIZZARD_DISCOVER_TOPICS = "false"
+BLIZZARD_STANDALONE_SINCE = ""
+ONLY_GUID = ""
+EXISTING_GUID = ""
+DISCORD_CHANNEL_ID = "900000000000000006"
+DISCORD_ALERT_CHANNEL_ID = ""
+DISCORD_ALERT_GUILD_ID = "900000000000000001"
+STATE_KEY = ""
+
+[env.preview.triggers]
+crons = []
+
+[env.preview.secrets]
+required = ["DISCORD_WEBHOOK"]
+
+[[env.preview.durable_objects.bindings]]
+name = "PATCH_FEED"
+class_name = "PatchFeed"
+
+[[env.preview.durable_objects.bindings]]
+name = "SPELL_EMOJIS"
+class_name = "SpellEmojis"

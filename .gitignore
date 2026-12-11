@@ -1,0 +1,11 @@
+.env*
+.dev.vars*
+.wrangler/
+wrangler.toml
+wrangler.json*
+node_modules/
+*.log
+*.pem
+*.key
+dist/
+local/

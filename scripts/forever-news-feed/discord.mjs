@@ -1,0 +1,340 @@
+import { newsTransport } from '../forever-spell-icons/publisher.mjs'
+import { destinationVerified, discordBot, messageAuthor, publicationEndpoints } from '../forever-spell-icons/discord-bot.mjs'
+import { resolveEmojis } from '../forever-spell-icons/registry.mjs'
+import { abilityLine } from '../forever-spell-icons/ability-line.mjs'
+
+const SNOWFLAKE = /^\d{17,20}$/
+const WEBHOOK = /^https:\/\/discord\.com\/api\/(?:v10\/)?webhooks\/(\d{17,20})\/[\w-]+$/
+const FIVE_MINUTES = 5 * 60 * 1000
+const VERIFY_EVERY = 30 * 60 * 1000
+const ONE_HOUR = 60 * 60 * 1000
+const RETAIN_RECEIPTS = 14 * 24 * 60 * 60 * 1000
+const MAX_DESCRIPTION = 4096
+const PAYLOAD_ERRORS = new Set([400, 405, 413, 415, 422])
+const DESTINATION_ERRORS = new Set([401, 403, 404])
+const archivedReceiptKey = id => 'discord-news:receipt:' + id
+
+export function readArchivedReceipt(storage, articleId) {
+  return storage.get(archivedReceiptKey(articleId))
+}
+
+export function discordWebhookVerified(state, webhookUrl, channel, now = Date.now(), bot) {
+  const sender = bot && now >= bot.from ? bot : undefined
+  const hookId = sender?.id ?? WEBHOOK.exec(webhookUrl ?? '')?.[1]
+  return Boolean(hookId && state?.verifiedHook === hookId && state.channel === channel &&
+    state.verifiedGuild === sender?.guildId &&
+    Number.isFinite(state.verifiedAt) && state.verifiedAt <= now && now - state.verifiedAt < VERIFY_EVERY)
+}
+
+export function articleImage(url) {
+  return /^https:\/\/wow\.zamimg\.com\/uploads\/blog\/images\/[a-z0-9._-]{1,250}\.(?:jpe?g|png|webp|gif)$/i.test(url ?? '')
+    ? url : undefined
+}
+
+export function newsCard(article) {
+  if (!/^\d{1,16}$/.test(article.id)) throw new Error('Invalid Wowhead article ID')
+  const literal = text => text.replace(/[\\*_~|]/g, '\\$&')
+  const lead = article.description
+  const points = (article.highlights ?? []).filter(point => point !== lead)
+  const lines = [
+    ...(lead ? [literal(lead), ...(points.length ? [''] : [])] : []),
+    ...points.map(point => '• ' + literal(point)),
+  ]
+  let description = lines.join('\n')
+  if (description.length > MAX_DESCRIPTION) {
+    const continuation = '\n\nПодробности на Wowhead.'
+    let length = continuation.length
+    const kept = []
+    for (const line of lines) {
+      length += line.length + Number(kept.length > 0)
+      if (length > MAX_DESCRIPTION) break
+      kept.push(line)
+    }
+    description = kept.length ? kept.join('\n').trimEnd() + continuation : continuation.trim()
+  }
+  const image = articleImage(article.image)
+  return {
+    allowed_mentions: { parse: [] },
+    flags: 4096,
+    embeds: [{
+      title: article.title,
+      url: 'https://www.wowhead.com/forever/ru/news/' + article.id,
+      color: 0xf99000,
+      ...(description && { description }),
+      ...(image && { image: { url: image } }),
+      footer: { text: 'Оригинал на Wowhead · WoW Forever' },
+      timestamp: new Date(article.date).toISOString(),
+    }],
+  }
+}
+
+function withNewsEmojis(card, abilities, emojis) {
+  const [embed] = card.embeds
+  if (!emojis?.size || !abilities?.length || !embed.description) return card
+  const lines = embed.description.split('\n')
+  const description = lines.map(line => abilityLine(line, abilities, emojis, value => value)).join('\n')
+  if (description.length > MAX_DESCRIPTION) return card
+  return { ...card, embeds: [{ ...embed, description }] }
+}
+
+async function discord(fetcher, url, method, data, auth) {
+  try {
+    return await fetcher(url, {
+      method,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10000),
+      headers: { 'content-type': 'application/json', ...auth },
+      ...(data && { body: JSON.stringify(data) }),
+    })
+  } catch {
+    // Transport errors may contain the webhook URL. Keep the token out of logs.
+    return undefined
+  }
+}
+
+function confirmed(message, hookId, channel, bot) {
+  return messageAuthor(message) === hookId && Boolean(message?.webhook_id) !== Boolean(bot) &&
+    message?.channel_id === channel && SNOWFLAKE.test(message.id ?? '')
+}
+
+function retryDelay(response, data) {
+  const seconds = [response.headers.get('retry-after'), data?.retry_after]
+    .map(Number).filter(value => Number.isFinite(value) && value > 0)
+  return Math.max(FIVE_MINUTES, ...seconds.map(value => Math.ceil(value * 1000)))
+}
+
+async function reconcile(state, command, fetcher, webhook, hookId, channel, currentTime, bot) {
+  const [, id, action] = /^(\d{1,16}):(retry|\d{17,20}):[a-zA-Z0-9_-]{1,48}$/.exec(command) ?? []
+  const queued = state.queue[id]
+  if (!queued?.sending) return { issue: 'no matching unconfirmed post' }
+  if (action === 'retry') {
+    delete queued.sending
+    delete queued.sendingHook
+    delete queued.retryAt
+  } else {
+    const sender = bot && queued.sendingHook === bot.id ? bot : undefined
+    if (sender) hookId = sender.id
+    if (queued.sendingHook && queued.sendingHook !== hookId) return { issue: 'post was attempted by a different webhook' }
+    const endpoints = publicationEndpoints(webhook, sender)
+    const readback = await discord(fetcher, endpoints.message(action), 'GET', undefined, endpoints.headers)
+    if (readback?.status === 429) {
+      const data = await readback.json().catch(() => undefined)
+      state.retryAt = currentTime() + retryDelay(readback, data)
+      return { issue: 'Discord rate limited the recovery check' }
+    }
+    const message = readback?.ok ? await readback.json().catch(() => undefined) : undefined
+    if (!confirmed(message, hookId, channel, sender) || message.id !== action ||
+        message.embeds?.[0]?.url !== queued.card.embeds[0].url) return { issue: 'message did not match' }
+    state.receipts[id] = { messageId: action, at: currentTime() }
+    delete state.queue[id]
+  }
+  state.reconciled = [...state.reconciled, command].slice(-50)
+  return { retryId: action === 'retry' ? id : undefined }
+}
+
+export async function publishNews(storage, env, published, fetcher = fetch, now = Date.now(), clock = Date.now,
+  { blockedIds = [], images = [], withdrawnIds = [] } = {}) {
+  const started = clock()
+  const currentTime = () => now + Math.max(0, clock() - started)
+  const cutoff = Date.parse(env.DISCORD_PUBLISH_SINCE)
+  const channel = env.DISCORD_CHANNEL_ID
+  const secret = env.DISCORD_NEWS_WEBHOOK
+  const hookId = WEBHOOK.exec(secret ?? '')?.[1]
+  if (!Number.isFinite(cutoff) || !SNOWFLAKE.test(channel ?? '') || !hookId) {
+    throw new Error('Missing or invalid Discord news delivery configuration')
+  }
+  const bot = discordBot(env, channel)
+  if (bot && env.NEWS_PUBLISHER) fetcher = newsTransport(env.NEWS_PUBLISHER, fetcher)
+  const webhook = secret.replace('/api/webhooks/', '/api/v10/webhooks/')
+  const key = 'discord-news'
+  const saved = await storage.get(key)
+  const state = saved ?? { channel, queue: {}, receipts: {}, reconciled: [] }
+  if (state.channel !== channel) throw new Error('Discord news channel requires separate delivery history')
+  const excluded = new Set((env.DISCORD_EXISTING_IDS ?? '').split(',').map(id => id.trim()))
+  const blocked = new Set(blockedIds)
+  const withdrawn = new Set(withdrawnIds)
+  const wanted = (id, item) => item.date >= cutoff && !excluded.has(id) && !withdrawn.has(id)
+  const eligible = (id, item) => wanted(id, item) && item.date <= now
+  let pruned = false
+  for (const [id, item] of Object.entries(state.queue)) {
+    // Leave uncertain sends available for explicit reconciliation after a cutoff change.
+    if (!item.sending && !wanted(id, item)) {
+      delete state.queue[id]
+      pruned = true
+    }
+  }
+  const entries = published.filter(article => eligible(article.id, article)).sort((a, b) => a.date - b.date)
+  const unblocked = entries.filter(article => !blocked.has(article.id))
+  const known = new Set([...Object.keys(state.queue), ...Object.keys(state.receipts)])
+  const additions = []
+  let restored = false
+  for (const article of unblocked) {
+    if (known.has(article.id)) continue
+    known.add(article.id)
+    const receipt = await readArchivedReceipt(storage, article.id)
+    if (receipt) {
+      state.receipts[article.id] = receipt
+      restored = true
+    } else {
+      additions.push(article)
+    }
+  }
+  const space = Math.max(0, 120 - Object.keys(state.queue).length)
+  for (const article of additions.slice(0, space)) {
+    state.queue[article.id] = { date: article.date, card: newsCard(article),
+      ...(article.abilities?.length && { abilities: article.abilities }),
+      ...(article.sourceHash && { sourceHash: article.sourceHash }) }
+  }
+  let repaired = false
+  for (const article of unblocked) {
+    const queued = state.queue[article.id]
+    if (!queued || queued.sending) continue
+    const revision = article.sourceHash && article.sourceHash !== queued.sourceHash
+    const repair = queued.payloadRejected && (!queued.sourceHash || article.sourceHash)
+    if (!revision && !repair) continue
+    const card = newsCard(article)
+    if (revision) {
+      queued.sourceHash = article.sourceHash
+      queued.date = article.date
+      repaired = true
+    }
+    if (JSON.stringify(queued.abilities ?? []) !== JSON.stringify(article.abilities ?? [])) {
+      queued.abilities = article.abilities ?? []
+      repaired = true
+    }
+    if (JSON.stringify(card) === JSON.stringify(queued.card)) continue
+    queued.card = card
+    delete queued.payloadRejected
+    delete queued.retryAt
+    repaired = true
+  }
+  for (const [id, url] of images) {
+    const queued = state.queue[id]
+    if (!queued || queued.sending || blocked.has(id)) continue
+    const image = articleImage(url)
+    if (!image || queued.card.embeds[0].image?.url === image) continue
+    queued.card.embeds[0].image = { url: image }
+    if (queued.payloadRejected) {
+      delete queued.payloadRejected
+      delete queued.retryAt
+    }
+    repaired = true
+  }
+  if (additions.length > space) console.error('Discord news queue is full', { deferred: additions.length - space })
+  // Keep receipts for any article still able to enter the current publication window.
+  const liveIds = new Set(entries.map(article => article.id))
+  for (const [id, receipt] of Object.entries(state.receipts)) {
+    if (!liveIds.has(id) && now - receipt.at > RETAIN_RECEIPTS) {
+      // Checkpoint the compact receipt before evicting it from hot delivery state.
+      // A failure between the two writes leaves both copies eligible for deduplication.
+      await storage.put(archivedReceiptKey(id), receipt)
+      delete state.receipts[id]
+      pruned = true
+    }
+  }
+  if (!saved || pruned || repaired || restored || additions.length && space) await storage.put(key, state)
+  const list = () => Object.entries(state.queue)
+  const result = sent => ({ sent, queued: list().length, uncertain: list().filter(([, item]) => item.sending).length })
+  const due = ([id, item]) => eligible(id, item) && !blocked.has(id) && !item.sending && (item.retryAt ?? 0) <= now
+  const recovery = env.DISCORD_RECONCILE
+  const shouldRecover = recovery && !state.reconciled.includes(recovery)
+  if ((!shouldRecover && !list().some(due) && discordWebhookVerified(state, secret, channel, now, bot)) ||
+      (state.retryAt ?? 0) > now) return result(0)
+
+  const activeSender = bot && now >= bot.from ? bot : undefined
+  const invalidateVerification = () => {
+    delete state.verifiedHook
+    delete state.verifiedGuild
+    delete state.verifiedAt
+  }
+  const verifyDestination = async sender => {
+    const endpoints = publicationEndpoints(webhook, sender)
+    const name = sender ? 'bot' : 'webhook'
+    const verify = async (target, matches) => {
+      const response = await discord(fetcher, target, 'GET', undefined, endpoints.headers)
+      const metadata = await response?.json().catch(() => undefined)
+      if (response?.ok && matches(metadata)) return
+      invalidateVerification()
+      if (response?.status === 429) state.retryAt = currentTime() + retryDelay(response, metadata)
+      if (DESTINATION_ERRORS.has(response?.status)) state.retryAt = currentTime() + ONE_HOUR
+      await storage.put(key, state)
+      if (response?.ok) throw new Error('Discord news ' + name + ' returned a different channel or identity')
+      const status = response?.status ?? 'connection error'
+      const code = Number.isInteger(metadata?.code) ? ' / ' + metadata.code : ''
+      throw new Error('Discord news ' + name + ' destination could not be verified (' + status + code + ')')
+    }
+    if (sender && !sender.verified) {
+      await verify(sender.identityUrl, identity => identity?.id === sender.id && identity.bot === true)
+      sender.verified = true
+    }
+    await verify(endpoints.target, metadata => destinationVerified(metadata, { bot: sender, channelId: channel, hookId }))
+    if (sender !== activeSender) return
+    const checkedAt = currentTime()
+    if (!discordWebhookVerified(state, secret, channel, checkedAt, bot)) {
+      const verifiedId = sender?.id ?? hookId
+      const changed = state.verifiedHook !== verifiedId
+      state.verifiedHook = verifiedId
+      if (sender) state.verifiedGuild = sender.guildId
+      else delete state.verifiedGuild
+      state.verifiedAt = checkedAt
+      await storage.put(key, state)
+      if (changed) console.log('Discord news ' + name + ' destination verified')
+    }
+  }
+  await verifyDestination(activeSender)
+  let deferredRetryId
+  if (shouldRecover) {
+    const { issue, retryId } = await reconcile(state, recovery, fetcher, webhook, hookId, channel, currentTime, bot)
+    if (issue) console.warn('Discord news reconciliation deferred', { reason: issue })
+    if (!issue || state.retryAt > now) await storage.put(key, state)
+    if (state.retryAt > now) return result(0)
+    // Let the next source check validate a manually unlocked card before it can send again.
+    deferredRetryId = retryId
+  }
+  const batch = list().filter(entry => entry[0] !== deferredRetryId && due(entry))
+    .sort(([, a], [, b]) => a.date - b.date).slice(0, 5)
+  let sent = 0
+  for (const [index, [id, item]] of batch.entries()) {
+    const sender = bot && item.date >= bot.from ? bot : undefined
+    const activeId = sender?.id ?? hookId
+    const endpoints = publicationEndpoints(webhook, sender)
+    if (index > 0 || shouldRecover || sender !== activeSender) await verifyDestination(sender)
+    const emojis = sender ? await resolveEmojis(env.NEWS_PUBLISHER ?? env.SPELL_EMOJIS, item.abilities?.map(ability => ability.texture)) : undefined
+    const card = withNewsEmojis(item.card, item.abilities, emojis)
+    item.sending = true
+    item.sendingHook = activeId
+    await storage.put(key, state)
+    const response = await discord(fetcher, endpoints.send, 'POST', card, endpoints.headers)
+    const data = await response?.json().catch(() => undefined)
+    const wrongDestination = response?.ok && (
+      SNOWFLAKE.test(data?.channel_id ?? '') && data.channel_id !== channel ||
+      SNOWFLAKE.test(messageAuthor(data) ?? '') && messageAuthor(data) !== activeId
+    )
+    if (response?.ok && confirmed(data, activeId, channel, sender)) {
+      state.receipts[id] = { messageId: data.id, at: currentTime() }
+      delete state.queue[id]
+      sent++
+    } else if (PAYLOAD_ERRORS.has(response?.status) || DESTINATION_ERRORS.has(response?.status) || response?.status === 429) {
+      delete item.sending
+      delete item.sendingHook
+      const rejectedAt = currentTime()
+      item.retryAt = rejectedAt + ONE_HOUR
+      console.warn('Discord rejected Wowhead news', { id, status: response.status })
+      if (response.status === 429) {
+        item.retryAt = state.retryAt = rejectedAt + retryDelay(response, data)
+      } else if (DESTINATION_ERRORS.has(response.status)) {
+        invalidateVerification()
+        state.retryAt = item.retryAt
+      } else {
+        item.payloadRejected = true
+      }
+    } else {
+      console.error('Discord news post needs reconciliation', { id, status: response?.status })
+      if (wrongDestination) invalidateVerification()
+    }
+    await storage.put(key, state)
+    if (wrongDestination) throw new Error('Discord news post returned a different channel or webhook')
+    if ([401, 403, 404, 429].includes(response?.status)) break
+  }
+  return result(sent)
+}
