@@ -3,7 +3,7 @@ import { newsSettings } from '../forever-spell-icons/publisher.mjs'
 import { discordBot } from '../forever-spell-icons/discord-bot.mjs'
 import { identifiedNewsAbilities, newsClasses } from '../forever-spell-icons/news-match.mjs'
 import { spellbookLookup } from '../forever-spell-icons/spellbook-cache.mjs'
-import { articleImage, discordWebhookVerified, publishNews, syncNewsIndex, readArchivedReceipt } from './discord.mjs'
+import { correctPublishedCard, articleImage, discordWebhookVerified, publishNews, syncNewsIndex, readArchivedReceipt } from './discord.mjs'
 import { balanceEvidence, normalizePercentUnits } from './balance.mjs'
 import { activeHolds, holdHealth, reportOverdueHolds, updateHolds } from './holds.mjs'
 
@@ -269,8 +269,10 @@ function safeHeadline(title, limit = 240) {
     !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\uFFFE\uFFFF<>]|https?:|@everyone|@here|\]\(|\x60/iu.test(title)
 }
 
+const repeatedWord = /(?<!\p{L})(\p{Script=Cyrillic}{4,})\s+\1(?!\p{L})/iu
+
 function safeTranslation(title, limit = 240) {
-  return safeHeadline(title, limit) && !/[\p{Co}\uFFFD]/u.test(title) &&
+  return safeHeadline(title, limit) && !repeatedWord.test(title) && !/[\p{Co}\uFFFD]/u.test(title) &&
     !title.match(/\p{L}+/gu)?.some(word => /\p{Script=Cyrillic}/u.test(word) && /\p{Script=Latin}/u.test(word))
 }
 
@@ -287,6 +289,7 @@ function stagedHotfixNotice(body) {
 
 // Match the terms in the English source before correcting a model's known mistranslations.
 const glossary = [
+  [/\bUndermine Reals?\b/i, 'Undermine Real = currency, retain the name Undermine Real. Crates are boxes bought with currency, not dungeons. Resource costs = количество материалов для изготовления, not auction prices.'],
   [/\bStrider Kick\b/i, 'Strider Kick = Удар долгонога', [[/Рык стрелка/giu, 'Удар долгонога']]],
   [/\bAimed Shot\b/i, 'Aimed Shot = Прицельный выстрел', [[/Выстрелом по цели/giu, 'Прицельным выстрелом']]],
   [/\bMulti-Shot\b/i, 'Multi-Shot = Залп', [[/Мульти-выстрелом/giu, 'Залпом']]],
@@ -504,7 +507,7 @@ async function draftArticle(ai, { title, context, body }, review = false) {
     const highlights = [...new Set([...(rollout ? [rollout] : []), ...facts.map(fact => fact.text), ...points])]
       .filter(point => point !== description)
     return { translation: { title: headline, ...(description && { description }), highlights },
-      needsReview: !validHeadline || !verifiedLead && balanceRejected }
+      needsReview: !validHeadline || !verifiedLead && balanceRejected || [lead, ...rawPoints].some(line => repeatedWord.test(line)) }
   }
   const [headline, summary, ...extra] = context ? response.split(/\r?\n/) : [response]
   if (!safeTranslation(headline) || !supported(headline)) throw new TranslationQualityError('Invalid Russian headline')
@@ -864,6 +867,9 @@ export async function runNewsCycle(storage, env, transport = fetch, now = Date.n
     }
   }
   if (cycle.error) throw cycle.error
+  if (delivery && !delivery.queued && !delivery.sent && saved?.published) {
+    await correctPublishedCard(storage, env, saved, transport).catch(() => console.warn('News correction deferred'))
+  }
   if (delivery) await syncNewsIndex(env, storage, saved?.published ?? []).catch(() => console.warn('News index unavailable'))
   return delivery ? { ...cycle.result, discord: delivery } : cycle.result
 }

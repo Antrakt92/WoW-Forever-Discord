@@ -721,3 +721,17 @@ test('the rewrite receives the original terms and must pass the same numerical c
   assert.equal(article.description, 'Урон Чародейского выстрела снижен на 30%.')
   assert.deepEqual(article.highlights, [])
 })
+
+test('repeated translation artifacts are filtered and request one clean rewrite', async () => {
+  const storage = store()
+  const xml = rss(item(555,body('Undermine Real crates have improved.')))
+  let calls = 0
+  const ai = { async run() {
+    calls++
+    return { response: 'Изменения наград\nНаграда стала ценнее.\n- ' + (calls === 1 ?
+      'Награда в подземелье Подземелье.' : 'Содержимое ящиков за Undermine Real улучшили.') }
+  } }
+  await refresh(storage, ai, cutoff, async () => new Response(xml), now)
+  assert.equal(calls,2)
+  assert.deepEqual((await storage.get('news')).published[0].highlights,['Содержимое ящиков за Undermine Real улучшили.'])
+})

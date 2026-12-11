@@ -875,3 +875,44 @@ test('a rejected webhook POST does not stall the same card after switching to a 
   }
   assert.equal((await publishNews(storage, botEnv, [story], active, now + 300000)).sent, 1)
 })
+
+test('editorial repair verifies source, receipt, author and previous body and never resends', async () => {
+  const { correctPublishedCard } = await import('./discord.mjs')
+  const original = { ...article('384199'),title:'Снижение стоимости расходников в WoW: Forever',
+    highlights:['Ящики в подземелье Подземелье.'] }
+  const storage = store()
+  await storage.put('discord-news',{channel,receipts:{384199:{messageId:message}}})
+  const saved = {published:[original],discordPrepared:[article('222')]}
+  await storage.put('news',saved)
+  const calls = []
+  let embeds = newsCard(original).embeds
+  const send = async (url, opts) => {
+    assert.ok(url.endsWith('/messages/' + message))
+    calls.push(opts.method)
+    if (opts.method === 'PATCH') embeds = JSON.parse(opts.body).embeds
+    return confirmed({embeds})
+  }
+  await correctPublishedCard(storage,env,{published:[{...original,title:'other'}]},send)
+  assert.deepEqual(calls,[])
+  for (const extra of [{webhook_id:message},{channel_id:message},{id:hook},{embeds:[{...embeds[0],description:'изменено'}]}]) {
+    const methods = []
+    await correctPublishedCard(storage,env,saved,async (url,opts) => {
+      methods.push(opts.method)
+      return confirmed({embeds,...extra})
+    })
+    assert.deepEqual(methods,['GET'])
+    assert.ok((await storage.get('discord-news')).correctionRetry > Date.now())
+    await storage.put('discord-news',{channel,receipts:{384199:{messageId:message}}})
+    await storage.put('news',saved)
+  }
+  await correctPublishedCard(storage,env,saved,send)
+  assert.deepEqual(calls,['GET','PATCH'])
+  assert.match(embeds[0].description,/Undermine Real/)
+  assert.equal(embeds[0].image.url,banner)
+  assert.deepEqual((await storage.get('news')).discordPrepared,saved.discordPrepared)
+  await correctPublishedCard(storage,env,saved,send)
+  assert.deepEqual(calls,['GET','PATCH'])
+  await storage.put('news',{published:[original]})
+  await correctPublishedCard(storage,env,{published:[original]},send)
+  assert.deepEqual(calls,['GET','PATCH','GET'])
+})

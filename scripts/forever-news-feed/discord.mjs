@@ -418,3 +418,60 @@ export async function appendRelatedPatch(env, links, card) {
   const description = [(embed.description ?? ''), '[Подробнее в «Патчи и баланс»](' + url + ')'].filter(Boolean).join('\n\n')
   if (description.length <= MAX_DESCRIPTION) embed.description = description
 }
+
+// Approved editorial copy applies only to this published article and this translation defect.
+const corrections = new Map([['384199', {
+  originalTitle: 'Снижение стоимости расходников в WoW: Forever',
+  defect: 'в подземелье Подземелье',
+  title: 'На рейдовые расходники скоро понадобится меньше материалов',
+  description: 'Игроки жалуются, что собирать расходники на рейды становится всё дороже. Джош Гринфилд рассказал, что уже изменили и чего ждать дальше.',
+  highlights: [
+    'Уже в игре — ящики за Undermine Real стали ценнее, а их содержимого стало больше.',
+    'В ближайшее время — на изготовление многих зелий, эликсиров и настоев будет уходить заметно меньше материалов. Точных цифр и даты пока нет.',
+    'Совет для освоения босса — начните с еды или настоя, пока учите механики. Полный набор расходников пригодится, когда уже близки к убийству.',
+  ],
+}]])
+
+// Never create another message. Read back the original sender, article and text before changing an embed.
+export async function correctPublishedCard(storage, env, saved, fetcher) {
+  const article = saved.published.find(a => {
+    const fix = corrections.get(a.id)
+    return fix && a.title === fix.originalTitle && a.highlights?.some(line => line.includes(fix.defect))
+  })
+  if (!article) return
+  const { defect, title, description, highlights } = corrections.get(article.id)
+  const state = await storage.get('discord-news')
+  const id = state?.receipts?.[article.id]?.messageId
+  const hookId = WEBHOOK.exec(env.DISCORD_NEWS_WEBHOOK ?? '')?.[1]
+  if (!hookId || !SNOWFLAKE.test(id ?? '') || state.channel !== env.DISCORD_CHANNEL_ID ||
+      state.retryAt > Date.now() || state.correctionRetry > Date.now()) return
+  const corrected = { ...article, title, description, highlights }
+  const [embed] = newsCard(corrected).embeds
+  const url = publicationEndpoints(env.DISCORD_NEWS_WEBHOOK.replace('/api/webhooks/', '/api/v10/webhooks/')).message(id)
+  const matches = data => confirmed(data, hookId, state.channel) && data.id === id &&
+    data.embeds?.length === 1 && data.embeds[0].url === embed.url
+  const final = data => matches(data) && data.embeds[0].title === title && data.embeds[0].description === embed.description
+  const original = await discord(fetcher, url, 'GET')
+  let data = original?.ok && await original.json()
+  let response = original
+  if (matches(data) && data.embeds[0].description?.includes(defect) &&
+      data.embeds[0].description === newsCard(article).embeds[0].description && data.embeds[0].title === article.title) {
+    response = await discord(fetcher, url, 'PATCH', { embeds: [embed], allowed_mentions: { parse: [] } })
+    data = response?.ok && await response.json()
+  }
+  if (!final(data)) {
+    const delay = response?.status === 429 ? retryDelay(response, await response.json().catch(() => null)) : ONE_HOUR
+    await storage.put('discord-news', { ...state, correctionRetry: Date.now() + delay })
+    console.warn('News correction not verified', { article: article.id })
+    return
+  }
+  const current = await storage.get('news')
+  current.published = current.published.map(a => a.id === article.id && a.sourceHash === article.sourceHash ? corrected : a)
+  if (state.correctionRetry) {
+    delete state.correctionRetry
+    await storage.put('discord-news', state)
+  }
+  await storage.put('news', current)
+  saved.published = current.published
+  console.log('News correction verified', { article: article.id })
+}
