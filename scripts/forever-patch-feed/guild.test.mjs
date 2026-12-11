@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { guildRequest, indexPatch, afterSync, subscriptionSweep } from './guild.mjs'
 import { newsCard, appendRelatedPatch, syncNewsIndex } from '../forever-news-feed/discord.mjs'
+import { patchHint } from '../forever-spell-icons/patch-hint.mjs'
 
 const channel = '900000000000000003'
 const patch = '900000000000000005'
@@ -24,6 +25,65 @@ function setup() {
   })).json()
   return { store, env, news, cmd }
 }
+
+const day = '2026-12-11'
+const dated = { title:'WoW: Forever Hotfixes for December 11th', date:Date.parse(day) }
+const hotfix = { guid:'foreverchanges-hotfix-' + day, anchor:'hotfix-' + day,
+  date:dated.date, title:'Хотфикс, 11 декабря 2026 г.' }
+const receipt = { ids:[message], hash:'ok', officialCoverage:['300:2'] }
+const destination = { url: 'https://discord.com/channels/' + [guild,patch,message].join('/') }
+async function lookup(news, hint, links = []) {
+  const result = await news.NEWS_PUBLISHER.fetch('https://guild.internal/links', {
+    method:'POST', body:JSON.stringify({ channelId:channel, links, hint }),
+  })
+  assert.equal(result.status, 200)
+  return result.json()
+}
+
+test('dated hints need one delivered official hotfix with current coverage and no conflicting Blizzard URL', async () => {
+  const { store, env, news } = setup()
+  const hint = patchHint(dated)
+  const key = 'patch:' + hotfix.guid
+  const official = { ...article, provenance:'official', officialCoverage:[url] }
+  store.put(key, receipt)
+  await indexPatch(store, env, hotfix, official)
+  assert.deepEqual(await lookup(news, hint), destination)
+  for (const links of [['invalid'],[url + '1'],[url, url + '1']]) assert.deepEqual(await lookup(news, hint, links), {})
+  for (const change of [{ pending:1 }, { retired:true }, { tombstone:true }, { officialCoverage:[] },
+    { hash:'other' }, { ids:['900000000000000022'] }]) {
+    store.put(key,{ ...receipt, ...change })
+    assert.deepEqual(await lookup(news, hint), {})
+  }
+  store.put(key, receipt)
+  const other = { ...hotfix, guid:'blizzard-hotfix-300-333', editorialDay:day, link:url, kind:'rolling' }
+  store.put('patch:' + other.guid,{ ids:['900000000000000022'], hash:'ok' })
+  await indexPatch(store, env, other, official)
+  assert.deepEqual(await lookup(news, hint), {})
+  await indexPatch(store, env, { ...other, kind:'standalone' }, official)
+  assert.deepEqual(await lookup(news, hint), destination)
+})
+
+test('data-only balance notes require the same day and the complete named spell set, even alongside a build', async () => {
+  const { store, env, news } = setup()
+  const spells = [{ name:'Щит маны', texture:'spell_shadow_detectlesserinvisibility' },
+    { name:'Ледяная преграда', texture:'spell_ice_lament' }]
+  const data = { ...article, provenance:'game-data', abilities:spells }
+  const tuning = { ...dated, title:'Mage Shields Buffed in Latest Hotfixes for WoW: Forever' }
+  const hint = patchHint(tuning, spells)
+  const build = { ...hotfix, guid:'foreverchanges-1.60.1.71346', title:'Сборка 1.60.1.71346' }
+  store.put('patch:' + build.guid,receipt)
+  await indexPatch(store, env, build, data)
+  assert.deepEqual(await lookup(news, hint), {})
+  store.put('patch:' + hotfix.guid, receipt)
+  await indexPatch(store, env, hotfix, data)
+  assert.deepEqual(await lookup(news, hint), destination)
+  assert.deepEqual(await lookup(news, patchHint(dated)), {})
+  assert.deepEqual(await lookup(news, patchHint({ ...tuning, date:tuning.date + 86400000 }, spells)), {})
+  for (const abilities of [[...spells,{ name:'Другой щит', texture:'spell_ice_lament' }],
+    [spells[0],{ ...spells[1], name:'Другой щит' }], [spells[0],{ ...spells[1], texture:'other' }]]) {
+    assert.deepEqual(await lookup(news, patchHint(tuning, abilities)), {})
+  }
+})
 
 test('linking needs exact post and a confirmed receipt, revoked coverage is not reusable', async () => {
   const { store, news } = setup()

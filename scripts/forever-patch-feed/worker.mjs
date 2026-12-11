@@ -10,7 +10,7 @@ import { clearPending, PENDING_ALERT, reportHealth, reportNewsHealth, savePendin
 import { isOfficialGuid, mechanicsCovered, officialPostKey, readOfficialHotfixes } from './official.mjs'
 
 const RECHECK_AGE = 14 * 24 * 60 * 60 * 1000
-const FORMAT_VERSION = 8
+const FORMAT_VERSION = 9
 const DELIVERY_RETRY_VERSION = 7
 const REQUEST_TIMEOUT = 20_000
 const MAX_REQUESTS = 40
@@ -603,7 +603,7 @@ function patchDestination(destination, bot, state, date) {
 
 const patchClasses = new Set(['druid', 'hunter', 'mage', 'paladin', 'priest', 'rogue', 'shaman', 'warlock', 'warrior'])
 
-async function patchAbilities(article, lookup) {
+export async function patchAbilities(article, lookup) {
   const abilities = [...(article.abilities ?? [])]
   const linked = new Set(abilities.map(({ id }) => id))
   for (const section of article.sections) {
@@ -634,7 +634,7 @@ async function resolvePatchIcons(env, store, record, bot, abilities) {
     }
   }
   if (icons.size) {
-    const next = { owner: bot.id, pairs: [...icons].slice(0, 32) }
+    const next = { owner: bot.id, pairs: [...icons].slice(0, 128) }
     if (JSON.stringify(previous) !== JSON.stringify(next)) {
       record.abilityIcons = next
       await store.put(inboxKeyFor(record.entry.guid), record)
@@ -787,7 +787,7 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
         const payloads = formatPatch(entry, withAbilities, COMPACT_MESSAGE_BYTES, showSpellIcons, emojis)
         if (await publish(record, article, payloads, store, webhook, owner, legacy, fetcher)) updates++
       }
-      await indexPatch(store, env, entry, article)
+      await indexPatch(store, env, entry, withAbilities)
       if (!useSnapshot && env.BLIZZARD_PUBLISH_SINCE) await recordOfficialCoverage(store, entry, article)
       if (editorialSourceHash && (await store.get('patch:' + entry.guid))?.hash) {
         record.editorialSourceHash = editorialSourceHash

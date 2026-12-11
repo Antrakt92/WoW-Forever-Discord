@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { identifiedNewsAbilities } from './news-match.mjs'
+import { identifiedNewsAbilities, newsClasses } from './news-match.mjs'
 
 const frost = { key: 'hunter-frost-trap', classSlug: 'hunter', en: 'Frost Trap', ru: 'Ледяная ловушка',
   texture: 'spell_frost_freezingbreath', ids: [13809] }
@@ -21,6 +21,37 @@ test('matches precise spellbook names within the right class and discards repeat
 test('leaves same-named spells unresolved within a class unless identity is unique', () => {
   const effect = { ...frost, key: 'hunter-frost-trap-effect', texture: 'spell_frost_frostnova', ids: [13810] }
   assert.deepEqual(identifiedNewsAbilities('Hunter\nFixed Frost Trap.', [frost, effect]), [])
+})
+
+test('typographic apostrophes match the same verified name without bypassing ambiguity', () => {
+  const normal = { classSlug: 'hunter', en: "Hunter's Mark" }
+  const curved = { classSlug: 'hunter', en: 'Hunter’s Mark' }
+  const text = 'Hunter\nHunter’s Mark now grants 90 Ranged Attack Power.'
+  assert.deepEqual(identifiedNewsAbilities(text, [normal]), [normal])
+  assert.deepEqual(identifiedNewsAbilities(text.replace('’', "'"), [curved]), [curved])
+  assert.deepEqual(identifiedNewsAbilities(text, [normal, curved]), [])
+})
+
+test('a spell variant or an improved talent does not identify a shorter player spell', () => {
+  const judgement = { classSlug: 'paladin', en: 'Judgement' }
+  const improved = { classSlug: 'paladin', en: 'Improved Holy Shock' }
+  const source = 'Paladin\nDamage from Seal of Fury, Judgement of Fury, and Improved Holy Shock reduced by 18%.'
+  assert.deepEqual(identifiedNewsAbilities(source, [judgement, shock]), [])
+  assert.deepEqual(identifiedNewsAbilities(source, [judgement, shock, improved]), [improved])
+  assert.deepEqual(identifiedNewsAbilities(source + '\nJudgement now affects Holy Shock.', [judgement, shock]), [judgement, shock])
+})
+
+test('an explicit player spell in item notes applies to that exact label and does not start a class section', () => {
+  const revive = { classSlug: 'druid', en: 'Revive' }
+  const source = 'Items\nWhitemane’s Chapeau now correctly reduces the casting time of the Druid spell Revive.'
+  assert.deepEqual(newsClasses(source), ['druid'])
+  assert.deepEqual(identifiedNewsAbilities(source + '\nWrath now hits harder.', [revive, { classSlug: 'druid', en: 'Wrath' }]), [revive])
+  assert.deepEqual(identifiedNewsAbilities(source.replace('Druid spell', 'Druid ability'), [revive]), [revive])
+  for (const phrase of ['Revive', 'Druid NPC spell Revive', 'Priest spell Revive', 'Druid spell Revive Pet']) {
+    assert.deepEqual(identifiedNewsAbilities(source.replace('Druid spell Revive', phrase), [revive]), [])
+  }
+  assert.deepEqual(identifiedNewsAbilities('Hunter\nChanged the Druid spell Frost Trap.', [frost]), [])
+  assert.deepEqual(identifiedNewsAbilities(source, [revive, { ...revive }]), [])
 })
 
 test('inline class labels and unpunctuated changes stay inside their own class sections', () => {

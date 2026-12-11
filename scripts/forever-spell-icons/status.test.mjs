@@ -20,7 +20,7 @@ test('badges need direct deployment evidence, not publication time or a single s
   const lines = ['Все изменения уже действуют.']
   assert.match(patchStatus(patch, { sections: [{ key: 'general', lines }] }), /^🟢/)
   assert.match(patchStatus(patch, { sections: [{ key: 'mage', lines }] }), /^⚪/)
-  assert.match(patchStatus(patch, { provenance: 'game-data' }), /не подтверждён/)
+  assert.match(patchStatus(patch, { provenance: 'game-data' }), /^⚪ По данным игры$/u)
 })
 
 test('questions, speculation, partial deployment and test realms cannot confirm a live rollout', () => {

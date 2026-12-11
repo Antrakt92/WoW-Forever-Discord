@@ -319,6 +319,8 @@ function nodeText(node, omitted = []) {
   if (omitted.includes(node.tag) || node.tag === 'svg') return ''
   if (node.tag === 'br') return ' '
   const content = node.children.map(child => nodeText(child, omitted)).join('')
+  if (node.tag === 'small' && hasClass(node, 'pn-found')) return ' ' + content + ' '
+  if (node.tag === 'small' && hasClass(node, 'pn-shape') && content.trim()) return ' (' + content.trim() + ') '
   return ['p', 'div', 'section'].includes(node.tag) ? ' ' + content + ' ' : content
 }
 
@@ -568,16 +570,99 @@ function bulletText(line, showSpellIcons) {
   return formatted + markdown(line.slice(offset))
 }
 
-function bullets(section, showSpellIcons, abilities, emojis, dataOnly) {
+// These timestamps describe a data capture, not when a hotfix went live.
+// Match only the known boilerplate and keep the actual change and all its qualifiers.
+const snapshotLead = /^Хотфиксы? к клиенту от \d{1,2} \p{L}+, (?:впервые замеченный )?в копии хотфиксов игровых миров, которую Raidbots сделал (?:в|к) \d\d:\d\d UTC (\d{1,2} \p{L}+)\. Blizzard не публиковала к (?:нему|ним) заметок\. (.+)$/u
+const cacheLead = /^Хотфиксы к клиенту от \d{1,2} \p{L}+, впервые замеченные (\d{1,2} \p{L}+) (?:в |между \d\d:\d\d и )\d\d:\d\d UTC в кэшах, которые присылают игровые миры\. Blizzard не публиковала к ним заметок\. (.+)$/u
+const technicalBuild = /^A technical build: its game data is the same as the (\d{4})-(\d{2})-(\d{2}) build's \((\d+\.\d+\.\d+\.\d+)\)\. Talents, spells and items did not change\.$/u
+
+// Only shorten exact leads. A revised source must retain any new dates and conditions.
+const shieldChanges = 'Слово силы: Щит, Щит маны, Защита от огня, Защита от магии льда, Ледяная преграда и Похищение жизни стали сильнее на низших рангах. Высший ранг каждого заклинания не изменился.'
+const legacyTalents = 'A hotfix to the October 30 build, first seen on October 30 in the cache the launch realms send, which Blizzard has posted no notes for. ' +
+  'It reworks the druid and paladin talent trees and brings in the racial pass announced on October 26. ' +
+  'Values that flip between hotfixes can come from differences between the NA and EU realms: in that case this page follows the newer hotfix.'
+
+const dataPrefix = 'Данные игры · '
+const clientReissue = /^Клиент от (\d{1,2} \p{L}+), прочитанный из его файлов: Blizzard не (?:о)?публиковала к нему заметок\. Он записывает в сам клиент (.+?), и ни один талант, классовое заклинание, расовая способность или предмет не (?:изменились|отличается от хотфиксов, которые уже есть на сайте)\.(.*)$/u
+const buildLead = /^Клиент от (\d{1,2} \p{L}+), прочитанный из его файлов: Blizzard не (?:о)?публиковала к нему заметок\. (.+)$/u
+const tryCalculator = /^Все эти изменения уже в игре\. Опробуй их в наших калькуляторах талантов: (?:\p{L}+, )*\p{L}+ и \p{L}+\.$/u
+
+// One short cache summary sometimes repeats only the first half of a more specific change.
+// Replace it only with a strictly matching detail, never a loosely similar statement.
+function combineSingleChange(sections) {
+  if (sections.length !== 2 || sections[0].key !== 'general' || sections.some(s => s.lines.length !== 1 || s.icon)) return sections
+  const [lead, detail] = sections
+  const source = cacheLead.exec(lead.lines[0])
+  if (!source || !source[2].endsWith('.')) return sections
+  const stem = source[2].slice(0, -1)
+  const full = detail.lines[0]
+  if (!full.startsWith(stem + ', ') && !full.startsWith(stem.replace(' теперь стоит у торговцев ', ': цена у торговцев ') + ', ')) return sections
+  return [{ ...lead, lines: [lead.lines[0].slice(0, -source[2].length) + full] }]
+}
+
+function readableSections(article, status, entryTitle) {
+  const sections = combineSingleChange(article.sections)
+  const isReissue = sections.some(section => section.key === 'general' && section.lines.some(line => clientReissue.test(line)))
+  return sections.flatMap(section => {
+    const lines = section.lines.flatMap(line => {
+      if (section.key === 'general') {
+        if (tryCalculator.test(line)) {
+          if (status === '🟢 Уже в игре' && sections.length > 1) return []
+          return ['Все эти изменения уже в игре.']
+        }
+        const reissue = clientReissue.exec(line)
+        if (reissue) {
+          const build = entryTitle.endsWith(' ' + reissue[1]) ? 'В клиент' : 'В клиент от ' + reissue[1]
+          return [build + ' перенесли ' + reissue[2] + '. Новых правок талантов, заклинаний классов, расовых способностей и предметов нет.' +
+            reissue[3] + ' Заметок Blizzard нет.']
+        }
+        const build = buildLead.exec(line)
+        if (build) {
+          const label = entryTitle.endsWith(' ' + build[1]) ? 'Данные клиента' : 'Данные клиента от ' + build[1]
+          return [label + '. ' + build[2] + ' Заметок Blizzard нет.']
+        }
+        if (article.official.length) line = line.replace(/\. список изменений Blizzard$/u, '.')
+      }
+      if (section.lines.length === 1 && /^Рецепты с новыми реагентами \(\d+\)$/u.test(section.title) &&
+          line === dataPrefix + 'Все рецепты, у которых изменились реагенты, по данным игры: каждый реагент с количеством, а где оно изменилось, было → стало.') {
+        return ['Список рецептов с количеством реагентов до и после правки доступен на ForeverChanges.']
+      }
+      if (isReissue && section.key === 'items' && line === dataPrefix + 'Ни один предмет не изменился.') return []
+      return [line.replace(/(Она в хотфиксе от \d{1,2} \p{L}+) ниже:/u, '$1:')]
+    })
+    if (!lines.length) return []
+    // Keep source labels inline on mixed notes, but move a long consecutive data appendix to its own heading.
+    const start = lines.findIndex(line => line.startsWith(dataPrefix))
+    if (start >= 0 && (start === 0 && section.icon && lines.length > 1 || lines.length - start >= 5) &&
+        section.key !== 'general' && lines.slice(start).every(line => line.startsWith(dataPrefix))) {
+      const title = article.provenance === 'game-data' ? section.title : section.title + ' · Данные игры'
+      const data = { ...section, title, lines: lines.slice(start).map(line => line.slice(dataPrefix.length)) }
+      return start ? [{ ...section, lines: lines.slice(0, start) }, data] : [data]
+    }
+    return [{ ...section, lines }]
+  })
+}
+
+function bullets(section, showSpellIcons, abilities, emojis, dataOnly, entryTitle) {
   const render = line => emojis ? abilityLine(line, abilities, emojis, markdown) : bulletText(line, showSpellIcons)
   const blocks = section.lines.map(line => {
-    if (dataOnly && section.key === 'general') {
-      // Keep the build date and observation time distinct from a release date.
-      const source = /^Хотфиксы? к клиенту от (\d{1,2} \p{L}+), (?:впервые замеченный )?в копии хотфиксов игровых миров, которую Raidbots сделал (в|к) (\d\d:\d\d UTC \d{1,2} \p{L}+)\. Blizzard не публиковала к (?:нему|ним) заметок\. (.+)$/u.exec(line)
+    if (section.key === 'general') {
+      const source = (dataOnly && snapshotLead.exec(line)) || cacheLead.exec(line)
       if (source) {
-        return comparisonLine(source[4], render, section.key) + '\n\n' +
-          'Клиент от ' + source[1] + '. Снимок Raidbots ' + source[2] + ' ' + source[3] + '. Заметок Blizzard нет.'
+        const observed = entryTitle.endsWith(' ' + source[1]) ? '' : 'Замечено ' + source[1] + '. '
+        const summary = source[2] === shieldChanges
+          ? 'Усилили пять щитов и «Похищение жизни» на младших рангах. Максимальные ранги не изменились.'
+          : source[2]
+        return comparisonLine(summary, render, section.key) + '\n\n' + observed + 'Заметок Blizzard нет.'
       }
+      if (line === legacyTalents) {
+        return 'Переработали таланты друидов и паладинов. Добавили расовые изменения, анонсированные 26 октября. ' +
+          'Цифры для Америки и Европы могут различаться. В таких случаях ForeverChanges показывает более свежие данные.\n\n' +
+          'Замечено 30 октября. Заметок Blizzard нет.'
+      }
+      const build = technicalBuild.exec(line)
+      if (build) return 'Техническая сборка. Данные как в версии ' + build[4] + ' от ' +
+        build[3] + '.' + build[2] + '.' + build[1] + '. Таланты, заклинания и предметы не изменились.'
     }
     return spellRanks(line, section.key, abilities, render, dataOnly) ?? '• ' + comparisonLine(line, render, section.key)
   })
@@ -590,10 +675,14 @@ function size(embed) {
 
 export function formatPatch(entry, article, byteLimit = Infinity,
   showSpellIcons = false, emojis) {
-  const { sections, official, provenance, abilities } = article
-  const status = patchStatus(entry, article)
+  const { official, provenance, abilities } = article
+  const badge = patchStatus(entry, article)
+  const status = badge === '⚪ Срок не указан' ? '' : badge
   const descriptionLimit = Number.isFinite(byteLimit) ? 1550 : 3900
-  const entryTitle = entry.title.replace(/,\s+(?=\d)/, ' ').replace(/\s+\d{4}\s+г\.$/u, '')
+  const entryTitle = entry.title.replace(/\s+\d{4}\s+г\.$/u, '')
+    .replace(/^Объявлено на (\d{1,2} \p{L}+), (\d{1,2} \p{L}+)$/u, 'Анонс от $2 · изменения на $1')
+    .replace(/,\s+(?=\d)/, ' ')
+  const sections = readableSections(article, status, entryTitle)
   const directBlizzard = Boolean(officialLink(entry.link))
   const kind = directBlizzard || provenance === 'official' ? 'Хотфикс Blizzard'
     : provenance === 'game-data' ? 'Изменения из игровых данных' : undefined
@@ -604,7 +693,7 @@ export function formatPatch(entry, article, byteLimit = Infinity,
   const general = []
   for (const section of sections) {
     const description = bullets(section, showSpellIcons,
-      abilities?.filter(({ id }) => id.startsWith(section.key + '-')), emojis, provenance === 'game-data')
+      abilities?.filter(({ id }) => id.startsWith(section.key + '-')), emojis, provenance === 'game-data', entryTitle)
     if (!section.icon) {
       general.push(`**${shorten(markdown(section.title), 256)}**\n${description}`)
       continue
@@ -631,10 +720,14 @@ export function formatPatch(entry, article, byteLimit = Infinity,
   }
   const sourceLine = headerSources.join(' · ')
   const summary = general.filter(group => /^\*\*(?:Классы|Игрок против игрока|Обновление)\*\*/u.test(group))
-  const intro = summary.join('\n\n').replace('**Игрок против игрока**', '**PvP**')
+  if (!summary.length && general.length === 1 && sections.length === 1) summary.push(general[0])
+  const intro = summary.map(group => group.replace(/^\*\*Обновление\*\*\n/u, ''))
+    .join('\n\n').replace('**Игрок против игрока**', '**PvP**')
   const headerWith = text => [status, text, sourceLine].filter(Boolean).join('\n\n')
   const fitsIntro = intro && intro.length <= 1350 && headerWith(intro).length <= descriptionLimit
-  const headerText = headerWith(fitsIntro ? intro : '')
+  const topics = [...new Set(sections.map(s => s.title.split(' · ')[0]).filter(title => title !== 'Обновление'))]
+  const overview = topics.length > 1 || sections[0]?.icon ? shorten(markdown(topics.join(' · ')), 230) : ''
+  const headerText = headerWith(fitsIntro ? intro : overview)
   if (headerText) header.description = headerText
   const rest = fitsIntro ? general.filter(group => !summary.includes(group)) : general
   const descriptions = splitDescription(rest.join('\n\n'), descriptionLimit)

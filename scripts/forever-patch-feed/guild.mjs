@@ -1,4 +1,5 @@
-import { officialPostKey } from './official.mjs'
+import { isOfficialGuid, officialPostKey } from './official.mjs'
+import { patchCriteria, spellSet, utcDay } from '../forever-spell-icons/patch-hint.mjs'
 import { comparisonTags } from './comparisons.mjs'
 import { commands, classLabels as labels } from '../forever-interactions/commands.mjs'
 import { subscribe, sendSubscriptions, pendingSweep } from './subscriptions.mjs'
@@ -11,6 +12,22 @@ const ready = env => env.GUILD_CATALOG === 'true' && valid(env.DISCORD_GUILD_ID)
 const newest = (a,b) => b.date - a.date || b.messageId.length - a.messageId.length || b.messageId.localeCompare(a.messageId)
 const patchKey = 'guild:patches'
 
+function hotfixMeta(entry, article, state) {
+  const day = utcDay(entry.date)
+  if (!day) return
+  if (isOfficialGuid(entry.guid) && entry.kind === 'rolling' && article.provenance === 'official' &&
+      officialPostKey(entry.link) && utcDay(Date.parse(entry.editorialDay)) === entry.editorialDay &&
+      Math.abs(Date.parse(entry.editorialDay) - entry.date) < 2 * 86_400_000) {
+    return { day: entry.editorialDay, hash: state.hash }
+  }
+  if (entry.guid !== 'foreverchanges-hotfix-' + day || entry.anchor !== 'hotfix-' + day ||
+      !/^Хотфикс, /.test(entry.title) || !['official','game-data'].includes(article.provenance)) return
+  const spells = spellSet(article.abilities)
+  const coverage = article.provenance === 'official' && article.officialCoverage?.length === 1
+    ? officialPostKey(article.officialCoverage[0]) : undefined
+  if (coverage || spells) return { day, hash: state.hash, coverage, spells }
+}
+
 export async function indexPatch(store, env, entry, article) {
   if (!ready(env)) return
   try {
@@ -19,8 +36,10 @@ export async function indexPatch(store, env, entry, article) {
     const messageId = state.ids[0]
     const groups = article.sections.filter(s => labels.has(s.key) && s.lines?.length)
     const changes = groups.map(s => ({ key: s.key, tags: comparisonTags(s.lines, s.key) }))
+    const hotfix = hotfixMeta(entry, article, state)
     const item = {
       guid: entry.guid, messageId, title: clean(entry.title), date: entry.date, changes,
+      ...(hotfix && { hotfix }),
       publishedAt: Number(BigInt(messageId) >> 22n) + 1420070400000,
       post: officialPostKey(entry.link) ?? null,
     }
@@ -30,13 +49,18 @@ export async function indexPatch(store, env, entry, article) {
   } catch { console.warn('Patch catalog update failed') }
 }
 
-async function current(store, env) {
+async function current(store, env, criteria) {
   const rows = await store.get(patchKey) ?? []
   if (!rows.length) return []
   const states = await store.get(rows.map(r => 'patch:' + r.guid))
   return rows.filter(r => {
     const state = states.get('patch:' + r.guid)
-    return delivered(state) && state.ids[0] === r.messageId
+    if (!delivered(state) || state.ids[0] !== r.messageId) return false
+    if (!criteria) return true
+    const hotfix = r.hotfix
+    if (hotfix?.day !== criteria.day || state.hash !== hotfix.hash) return false
+    if (criteria.spells) return hotfix.spells === criteria.spells
+    return r.post || (hotfix.coverage && state.officialCoverage?.includes(hotfix.coverage))
   }).map(r => ({ ...r, url: link(env, env.DISCORD_CHANNEL_ID, r.messageId), classes: r.changes.map(c => c.key) }))
 }
 
@@ -63,7 +87,13 @@ export async function afterSync(store, env, now = Date.now()) {
   } catch { console.warn('Guild background work incomplete') }
 }
 
-async function related(store, env, links) {
+async function related(store, env, links, hint) {
+  if (!links.length) {
+    const criteria = patchCriteria(hint)
+    if (!criteria) return {}
+    const matches = await current(store, env, criteria)
+    return matches.length === 1 ? { url: matches[0].url } : {}
+  }
   const keys = new Set(links.map(officialPostKey))
   if (keys.size !== 1 || keys.has(undefined)) return {}
   const [key] = keys
@@ -108,7 +138,7 @@ export async function guildRequest(request, env, store) {
   if (!data || !valid(data.channelId)) return deny()
   if (data.channelId === env.DISCORD_NEWS_CHANNEL_ID) {
     if (pathname === '/links' && Array.isArray(data.links) && data.links.length <= 6)
-      return Response.json(await related(store, env, data.links))
+      return Response.json(await related(store, env, data.links, data.hint))
     if (pathname === '/news' && Array.isArray(data.items) && data.items.length <= 10) {
       const items = data.items.filter(r => valid(r?.messageId) && Number.isFinite(r.date))
         .map(r => ({ title: clean(r.title), messageId: r.messageId, date: r.date })).sort(newest)

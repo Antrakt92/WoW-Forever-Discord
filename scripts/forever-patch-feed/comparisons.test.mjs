@@ -105,3 +105,29 @@ test('a rising penalty or incoming damage is not a class buff', () => {
     assert.doesNotMatch(render(line), /🟢|🔴/)
   }
 })
+
+test('sparse ranked changes distinguish unavailable data from an unchanged value', () => {
+  const line = ranks.replace('1–3', '1–9').replace('на 2-м', 'на 4-м').replace('на 3-м', 'на 7-м').replace('4-й ранг', '10-й ранг')
+  const compact = text => spellRanks(text, 'mage', [{ name: 'Ледяная преграда' }], x => x, true)
+  for (const show of [render, compact]) {
+    const text = show(line)
+    assert.ok(text.includes('Нет сравнения для рангов 2, 3, 5, 6, 8 и 9.'))
+    assert.equal(text.match(/Нет сравнения/gu).length, 1)
+    assert.ok(show(ranks.replace('740 вместо 617 на 2-м и ', '')).includes('Нет сравнения для ранга 2.'))
+    assert.doesNotMatch(show(ranks), /Нет сравнения/u)
+    assert.doesNotMatch(text, /Ранг [235689]/u)
+  }
+})
+
+test('alternatives and per-charge caps never collapse into a single ambiguous delta', () => {
+  for (const text of [
+    'Уровень предмета снижен до 38 или 42 (было 43).',
+    'Урон теперь 20% либо 15% (было 17%).',
+    'Урон 38 ед. или 42 ед. (было 43 ед.).',
+    'Урон повышают на 4% за ранг вместо 2%, до 20% вместо 10%.',
+    'Каждый заряд даёт +2% к скорости передвижения (было 1%), до 60% (было 30%).',
+  ]) {
+    assert.equal(render(text), text)
+    assert.deepEqual(comparisonTags([text]), [])
+  }
+})

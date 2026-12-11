@@ -1,3 +1,6 @@
+import { skillChanges } from './tuning.mjs'
+import { sourceBrief } from './source-brief.mjs'
+import { patchHint } from '../forever-spell-icons/patch-hint.mjs'
 import { briefInstructions, reviewedBrief, recipeTerms } from './brief.mjs'
 import { cleanProse, supportedProse, distinctProse } from './editorial.mjs'
 import { newsStatus } from '../forever-spell-icons/status.mjs'
@@ -48,9 +51,26 @@ function articleContext(html) {
     .replace(/\b(?:read more|continue reading)\s*(?:»|…|\.\.\.)?$/i, '').trim().slice(0, 480)
 }
 
+// In a tooltip diff, discarded spans can contain a complete old spell or only
+// part of a name. Strip them before flattening markup, including deleted links.
+function currentText(input) {
+  let offset = 0
+  let result = ''
+  const stack = []
+  for (const tag of input.matchAll(/<\s*(\/?)\s*(del|strike|s)(?=[\s>])[^>]*>|\[(\/?)(del|strike|s)(?=[\s=\]])[^\]\n]*\]/gi)) {
+    const key = tag[0][0] + (tag[2] ?? tag[4]).toLowerCase()
+    if (!stack.length) result += input.slice(offset, tag.index) + ' '
+    if (tag[1] || tag[3]) {
+      if (stack.at(-1) === key) stack.pop()
+    } else stack.push(key)
+    offset = tag.index + tag[0].length
+  }
+  return stack.length ? result : result + input.slice(offset)
+}
+
 function articleBody(html) {
-  const text = decodeXml(html
-    .replace(/<!--[^]*?-->|<(script|style)\b[^>]*>[^]*?<\/\1\s*>/gi, '')
+  const text = decodeXml(currentText(html
+    .replace(/<!--[^]*?-->|<(script|style)\b[^>]*>[^]*?<\/\1\s*>/gi, ''))
     .replace(/<\/?(?:p|br|div|li|tr|h[1-6]|blockquote)\b[^>]*>|\[\/?(?:li|tr|h[1-6]|quote)\b[^\]\n]*\]/gi, '\n')
     .replace(/<[^>]*>|\[\/?[a-z][^\]\n]{0,300}\]/gi, ' '))
     .split(/\r?\n/).map(line => line.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/\s+/g, ' ').trim())
@@ -77,7 +97,7 @@ function scalarText(raw) {
 // Keep the exact URL for cross-feed matching, never derive a post from a headline or slug.
 function collectBlizzardLinks(raw, links) {
   if (links.size >= 6 || !raw.includes('us.forums.blizzard.com')) return
-  const visible = raw.replace(/<!--[^]*?-->|<(script|style)\b[^>]*>[^]*?<\/\1\s*>/gi, ' ')
+  const visible = currentText(raw.replace(/<!--[^]*?-->|<(script|style)\b[^>]*>[^]*?<\/\1\s*>/gi, ' '))
     .replace(/<(?:[^<>"']|"[^"]*"|'[^']*')*>/g, tag => {
       if (/^<a\s/i.test(tag)) {
         for (const [, key, double, single, plain] of tag.matchAll(/\s([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)) {
@@ -330,7 +350,7 @@ function verifiedFacts(title, body = '') {
   const facts = []
   const healers = /Restoration Druids and Holy Priests[^\n]*dominating the healing meters[^\n]*Restoration Shamans and Holy Paladins are doing almost half the healing/i
   if (healers.test(body)) facts.push({
-    topic: /показател|общ\p{L}* исцелен|лечат|хилят|метр|healing meters/iu,
+    topic: /в (?:два|2) раза хуже|доминируют в рейдовых логах|показател|общ\p{L}* исцелен|лечат|хилят|метр|healing meters/iu,
     text: 'По данным рейдовых логов, холи-паладины и рестор-шаманы дают примерно вдвое меньше общего исцеления, чем рестор-друиды и холи-жрецы.',
     ...(/Holy Paladins? and Restoration Shamans Struggling/i.test(title) &&
       { headline: 'Холи-паладины и рестор-шаманы отстают по исцелению в рейдах Forever' }),
@@ -339,12 +359,16 @@ function verifiedFacts(title, body = '') {
     topic: /одн\p{L}* цел|одиночн\p{L}* цел|танк|single.target|бафф\p{L}* жрец/iu,
     text: 'Крис Зирхут объяснил, что холи-паладин рассчитан на лечение одной цели, прежде всего танка.',
   })
+  if (healers.test(body) && /Kris also mentions that he's on board with buffing Holy Paladins more if needed/i.test(body)) facts.push({
+    topic: /готов|увеличени|усилени|бафф/iu,
+    text: 'По словам Зирхута, если понадобится, холи-паладинов могут усилить.',
+  })
   const trapAbility = /Explosive Trap was not hitting consistently[^\n]*\n[^\n]*Explosive Trap was not able to be present[^\n]*multiple Hunters[^\n]*\n[^\n]*Explosive Trap was not activating Entrapment/i
   if (trapAbility.test(body)) facts.push({
     topic: /(?:взрывн|ледян)\p{L}* ловушк|град\p{L}* стрел|\b(?:explosive|frost) trap\b/iu,
-    text: 'Взрывная ловушка теперь стабильно попадает по целям и снова вызывает срабатывание «Удержания». Взрывные ловушки нескольких охотников могут одновременно действовать на одной цели.' +
+    text: 'Охотник. Взрывная ловушка теперь стабильно попадает по целям и снова вызывает срабатывание «Удержания». Взрывные ловушки нескольких охотников могут одновременно действовать на одной цели.' +
       (/Frost Trap was not able to be present[^\n]*multiple Hunters/i.test(body) ?
-        ' Исправление для нескольких охотников касается и ледяной ловушки.' : ''),
+        ' «Ледяная ловушка» теперь тоже работает у нескольких охотников на одной цели.' : ''),
   })
   if (/Chromatic Elite Guards now respawn with General Drakkisath\./i.test(body)) facts.push({
     topic: /драккисат|drakkisath/iu,
@@ -376,7 +400,7 @@ function verifiedFacts(title, body = '') {
   return facts
 }
 
-const outsideForever = /\b(?:Midnight|MoP Classic|Mists of Pandaria Classic|Season of Discovery|Burning Crusade Classic|Celebration Bundle|Take a Timewalk Down Memory Lane)\b|Асталор|Миднайт/iu
+const outsideForever = /\b(?:BCCA|Fury of the Sunwell|Midnight|MoP Classic|Mists of Pandaria Classic|Season of Discovery|Burning Crusade Classic|Celebration Bundle|Take a Timewalk Down Memory Lane)\b|Асталор|Миднайт/iu
 
 // WoW Weekly mixes several games in the headline and introduction. Only keep clearly
 // delimited Forever sections when there is a separate heading for a different product.
@@ -403,11 +427,15 @@ class TranslationQualityError extends Error {}
 const FALLBACK_TITLE = 'Изменения баланса WoW Forever'
 const FALLBACK_DETAIL = 'Числа и условия изменений приведены в оригинале Wowhead.'
 
-export async function translateArticle(ai, item) {
-  return await reviewedBrief(item) ?? (await draftArticle(ai, item)).translation
+export async function directBrief(item) {
+  return sourceBrief(item, stagedHotfixNotice(item.body)) ?? await reviewedBrief(item)
 }
 
-async function draftArticle(ai, { title, context, body }, review = false) {
+export async function translateArticle(ai, item) {
+  return await directBrief(item) ?? (await draftArticle(ai, item)).translation
+}
+
+async function draftArticle(ai, { title, context, body, abilities }, review = false) {
   const weekly = weeklySections(title, body)
   if (weekly) {
     title = 'WoW Weekly — WoW: Forever'
@@ -421,13 +449,23 @@ async function draftArticle(ai, { title, context, body }, review = false) {
   const terms = glossary.filter(([pattern]) => pattern.test(source))
   const balance = balanceEvidence(body, terms)
   const facts = [...balance.facts, ...verifiedFacts(title, body)]
+  // Keep the verified class and figure together even on a previously unseen topic.
+  // Don't let a second, machine-translated bullet reverse or duplicate the change.
+  if (body && abilities?.length && !weekly) {
+    for (const text of skillChanges(body, abilities)) {
+      const named = abilities.filter(a => text.includes('«' + a.name + '»'))
+      if (!named.length) continue
+      facts.push({ text, topic: { test: line => named.some(a =>
+        line.includes(a.name) || a.en && line.includes(a.en)) } })
+    }
+  }
   if (liveShields && body.includes('Ice Barrier')) {
     // Conflicting rank labels must not become claims about the final rank.
     for (let i = facts.length - 1; i >= 0; i--) {
       if (/ледян\p{L}+ преград|ice barrier/iu.test(facts[i].text)) facts.splice(i, 1)
     }
   }
-  const names = [...terms.map(([, name]) => name), ...recipeTerms(source)].filter(Boolean).join('; ')
+  const names = [...terms.map(([, name]) => name), ...recipeTerms(source), ...(abilities ?? []).filter(a => a.en && a.name && source.includes(a.en)).slice(0, 20).map(a => a.en + " = «" + a.name + "»")].filter(Boolean).join('; ')
   const sourcePercentages = new Set(percentages(source))
   const supported = (line, reference = source) =>
     supportedProse(line, reference) && !(liveShields && /максимальн|последн|старш|высш/iu.test(line)) && !(weekly && outsideForever.test(line)) &&
@@ -443,6 +481,12 @@ async function draftArticle(ai, { title, context, body }, review = false) {
             'Keep all conditions. Skip uncertain details, never mix alphabets in a word. Return a headline and a distinct lead. ' : '') +
           'Cover WoW Forever only in multi-game roundups. Skip other game editions and unrelated store promotions. ' +
           'Use idiomatic Russian, agree adjectives with their nouns, and rewrite English word order, passive voice and puns where needed. ' +
+          'Never translate raid names or guild names literally. Priest = жрец. Barrow Deeps is a raid, cloth = ткань. ' +
+          (body && body.length < 380 ? 'For this short source give only a specific headline and ONE distinct sentence. No bullets or restatement. ' : '') +
+          (body ? 'Write for Russian guild Discord. Put the actual answer, name or outcome in the headline, not a topic like «Новый инструмент Wowhead». ' +
+            'The next sentence must add the practical detail. Use active verbs and natural Russian cases. No «встреча», «претерпел», «является», «мы», «теперь игроки могут» or generic closing comments. ' +
+            'A tiny announcement needs only two lines. Keep meaningful limitations and precise dates instead of promotional claims. For a bug give the workaround first. ' +
+            'If HTML stripped an item or spell name, omit dependent figures. Retain the source map ID and coordinates for /way directions. ' : '') +
           briefInstructions(title) + 'Line 1: a standalone Russian headline up to 140 characters. ' +
           (body ? 'Line 2: one or two Russian sentences that explain what happened, where and why it matters, up to 300 characters. ' +
             'Then use as many concise bullets as needed for distinct facts, each starting with "- " on its own line. ' +
@@ -494,7 +538,13 @@ async function draftArticle(ai, { title, context, body }, review = false) {
   if (body) {
     const [generatedHeadline, ...lines] = response.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
     const headlineSource = protectedTerms.some(([english]) => english.test(title)) ? title : source
-    const derivedHeadline = liveShields ? 'В WoW Forever усилили щиты магов и жрецов' : facts.find(fact => fact.headline)?.headline
+    const derivedHeadline = /Wowhead's new Find a Crafter tool/i.test(body) ? 'На Wowhead можно найти мастера по нужному рецепту' :
+      /World of Warcraft is coming to Season 2 of Secret Level on Prime Video!/i.test(body) ? 'Во втором сезоне Secret Level покажут историю по World of Warcraft' :
+      /For World of Warcraft, this reward is Cuddly Sapphire Grrgle/.test(body) && /Timewalking/.test(body) ?
+        'За вход на сайт Timewalking дают плюшевого мурлока для WoW' :
+      /Reset Cheese Fixed on Drakkisath/i.test(title) &&
+      /Chromatic Elite Guards now respawn with General Drakkisath\./i.test(body)
+      ? 'Стражи Драккисата снова появляются вместе с боссом' : liveShields ? 'В WoW Forever усилили щиты магов и жрецов' : facts.find(fact => fact.headline)?.headline
     const validHeadline = derivedHeadline || safeTranslation(generatedHeadline) && supported(generatedHeadline, headlineSource)
     const headline = derivedHeadline ?? (validHeadline ? generatedHeadline :
       generatedHeadline && !balance.supports(generatedHeadline) ? FALLBACK_TITLE : undefined)
@@ -502,14 +552,16 @@ async function draftArticle(ai, { title, context, body }, review = false) {
     const bullets = /^[-•]\s+/
     const lead = lines[0]
     const supportedDetail = (line, limit) => safeTranslation(line, limit) && supported(line) &&
+      !/^(?:Друид|Охотник|Маг|Паладин|Жрец|Разбойник|Шаман|Чернокнижник|Воин)[.:]?$/iu.test(line) &&
       !facts.some(fact => fact.topic.test(line))
     const rawPoints = lines.filter(line => bullets.test(line)).map(line => line.replace(bullets, '').trim())
     const points = rawPoints.flatMap(line => balance.known ? line.split(/;\s+/u) : [line])
       .filter(line => supportedDetail(line, 600) && line !== headline)
     const balanceRejected = [lead, ...rawPoints].some(line => line && !balance.supports(line))
-    const verifiedLead = liveShields ? 'Правки уже действуют на игровых серверах.' :
+    const primary = facts.find(fact => fact.headline)?.text
+    const verifiedLead = primary ?? (liveShields ? 'Правки уже действуют на игровых серверах.' :
       supportedDetail(lead, 300) && !bullets.test(lead) && distinctProse([lead], [headline]).length ? lead :
-      points.find(point => point.length <= 300) ?? facts[0]?.text ?? rollout
+      points.find(point => point.length <= 300) ?? facts[0]?.text ?? rollout)
     const description = verifiedLead ?? (balanceRejected ? FALLBACK_DETAIL : undefined)
     if (!description && !points.length) throw new TranslationQualityError('Missing Russian news digest')
     const highlights = distinctProse([...(rollout ? [rollout] : []), ...facts.map(fact => fact.text), ...points], [headline, description])
@@ -538,7 +590,7 @@ async function sourceHash({ title, link, date, context, body }) {
 
 class NewsSourceError extends Error {}
 
-async function translateWithReview(ai, item, reserve) {
+export async function translateWithReview(ai, item, reserve) {
   const draft = await draftArticle(ai, item).catch(error => ({ error }))
   // Recheck failed validation or a generic digest, never an upstream outage. A reservation
   // write failure must stop the cycle rather than behaving like a translation failure.
@@ -754,27 +806,26 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
     // A replacement for a tracked article may need staging even when new deliveries are paused.
     if (!ready(item) || item.awaitingCapacity ||
         eligibleForDiscord?.(item) && !hasExistingSlot(item) && state.discordPrepared.length >= MAX_DISCORD_PREPARED) continue
-    const direct = await reviewedBrief(item)
+    const hash = eligibleForDiscord?.(item) ? corrections.get(item.id) ?? await sourceHash(item) : undefined
+    let abilities = []
+    if (hash && getAbilities) {
+      try { abilities = await getAbilities(item) } catch {
+        console.warn('Ability lookup unavailable for Wowhead news', { id: item.id })
+      }
+    }
+    const direct = await directBrief({ ...item, abilities })
     if (!direct && !await reserve()) break
-    const reviewed = direct ? { translation: direct } : await translateWithReview(ai, item, reserve)
+    const reviewed = direct ? { translation: direct } : await translateWithReview(ai, { ...item, abilities }, reserve)
     try {
       if (reviewed.error) throw reviewed.error
       if (eligibleForDiscord?.(item) && (reviewed.translation.description === FALLBACK_DETAIL || reviewed.translation.title === FALLBACK_TITLE)) {
         throw new TranslationQualityError("No verifiable summary")
       }
       const { translation } = reviewed
-      const hash = eligibleForDiscord?.(item) ? corrections.get(item.id) ?? await sourceHash(item) : undefined
-      let abilities = []
-      if (hash && getAbilities) {
-        try {
-          abilities = await getAbilities(item)
-        } catch {
-          console.warn('Ability lookup unavailable for Wowhead news', { id: item.id })
-        }
-      }
       const status = newsStatus(item)
+      const hint = patchHint(item, abilities)
       const published = { id: item.id, date: item.date, link: RUSSIAN_NEWS + '/' + item.id,
-        ...(status && { status }),
+        ...(status && { status }), ...(hint && { patchHint: hint }),
         ...(item.sourceBlizzardLinks?.length && { sourceBlizzardLinks: item.sourceBlizzardLinks }),
         ...translation, ...(item.image && { image: item.image }), ...(hash && { sourceHash: hash }), ...(abilities.length && { abilities }) }
       state.queue = state.queue.filter(entry => entry.id !== item.id)
@@ -807,14 +858,14 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
       let handled = false
       for (const article of state.published) {
         const input = sourceById.get(article.id)
-        if (!input || article.date !== input.date || !eligibleForDiscord?.(input) ||
+        if (!['384196', '384200'].includes(article.id) || !input || article.date !== input.date || !eligibleForDiscord?.(input) ||
             !confirmed[article.id] || confirmed[article.id].cardHash || confirmed[article.id].editRetry > now) continue
         const direct = await reviewedBrief(input)
         if (!direct || article.title === direct.title) continue
         const senderId = article.id === '384200' ? env.DISCORD_BOT_ID : undefined
         if (article.id === '384200' && !senderId) continue
         const updated = { ...article, ...direct, sourceHash: await sourceHash(input) }
-        const previousCard = newsCard(article)
+        const previousCard = newsCard(article, { legacy: true })
         await reviseNewsCard(storage, env, state, article, updated, { now: currentTime(), fetcher, senderId, previousCard })
         handled = true
         break
@@ -822,7 +873,7 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
       if (!handled) await refreshPublishedNews(storage, env, state, sourceById, {
         now: currentTime(), fetcher, sourceHash, getAbilities,
         translate: async item => {
-          const direct = await reviewedBrief(item)
+          const direct = await directBrief(item)
           if (direct) return { translation: direct }
           return await reserve() ? translateWithReview(ai, item, reserve) : undefined
         },
@@ -861,7 +912,7 @@ function newsAbilityLookup(storage, bot, transport, now) {
     if (!article.body || article.date < bot.from) return []
     const classes = newsClasses(article.body)
     const catalog = (await Promise.all(classes.map(lookup))).flat()
-    return identifiedNewsAbilities(article.body, catalog).map(({ ru, texture }) => ({ name: ru, texture }))
+    return identifiedNewsAbilities(article.body, catalog).map(({ ru, en, texture, classSlug }) => ({ name: ru, en, texture, classSlug }))
   }
 }
 

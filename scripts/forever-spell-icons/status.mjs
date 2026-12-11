@@ -35,7 +35,7 @@ export function newsStatus({ title = '', context = '', body = '' }) {
 }
 
 export function patchStatus(entry, article) {
-  if (article.provenance === 'game-data') return '⚪ Данные игры · срок не подтверждён'
+  if (article.provenance === 'game-data') return '⚪ По данным игры'
   const lines = (article.sections ?? []).flatMap(section => section.lines ?? [])
   const text = [entry.title, ...lines].join('\n')
   const titleStatus = evidence(entry.title ?? '')
