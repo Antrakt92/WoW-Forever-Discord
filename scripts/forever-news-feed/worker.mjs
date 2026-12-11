@@ -1,3 +1,4 @@
+import { inspectDraft } from './cloud-editor.mjs'
 import { skillChanges } from './tuning.mjs'
 import { sourceBrief } from './source-brief.mjs'
 import { patchHint } from '../forever-spell-icons/patch-hint.mjs'
@@ -599,8 +600,26 @@ async function sourceHash({ title, link, date, context, body }) {
 
 class NewsSourceError extends Error {}
 
-export async function translateWithReview(ai, item, reserve) {
+export async function translateWithReview(ai, item, reserve, cloudEditor = false) {
   const draft = await draftArticle(ai, item).catch(error => ({ error }))
+  if (cloudEditor) {
+    if (draft.error && !(draft.error instanceof TranslationQualityError)) return draft
+    if (!await reserve()) return { error: new TranslationQualityError('No editor slot') }
+    try {
+      const weekly = weeklySections(item.title, item.body)
+      const input = weekly ? { ...item, body: weekly, title: 'WoW Weekly — WoW: Forever', context: undefined } : item
+      const choice = await inspectDraft(ai, MODEL, input, draft)
+      if (choice?.keep) return draft
+      if (choice?.response) {
+        // Re-run the numerical and language checks locally. This adapter cannot call AI.
+        const checked = await draftArticle({ run: async () => choice }, item)
+        if (!checked.needsReview && (!item.body || checked.translation?.description)) return checked
+      }
+      return { error: new TranslationQualityError('Editor requested review') }
+    } catch {
+      return { error: new TranslationQualityError('Editor could not verify digest') }
+    }
+  }
   // Recheck failed validation or a generic digest, never an upstream outage. A reservation
   // write failure must stop the cycle rather than behaving like a translation failure.
   if (!item.body || !(draft.error instanceof TranslationQualityError || draft.needsReview) ||
@@ -614,7 +633,7 @@ export async function translateWithReview(ai, item, reserve) {
 }
 
 export async function refresh(storage, ai, startAt, transport = fetch, now = Date.now(), clock = Date.now,
-  { discordPublishSince, discordExistingIds, getAbilities, editPublished } = {}) {
+  { discordPublishSince, discordExistingIds, getAbilities, editPublished, cloudEditor = false } = {}) {
   const started = clock()
   const currentTime = () => now + Math.max(0, clock() - started)
   const cutoff = Date.parse(startAt)
@@ -791,14 +810,15 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
   if (sourceError) throw sourceError
   let translated = 0
   let attempted = 0
-  const reserve = async () => {
-    if (attempted >= MAX_PER_CHECK) return false
+  const slots = cloudEditor ? 2 : 1
+  const reserve = async (required = 1) => {
+    if (attempted + required > MAX_PER_CHECK) return false
     const attemptDay = utcDay(currentTime())
     if (attemptDay !== state.day) {
       state.day = attemptDay
       state.attempts = 0
     }
-    if (state.attempts >= MAX_PER_DAY) return false
+    if (state.attempts + required > MAX_PER_DAY) return false
     // Include each attempt before invoking the provider, so crashes cannot bypass the cap.
     attempted++
     state.attempts++
@@ -823,8 +843,8 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
       }
     }
     const direct = await directBrief({ ...item, abilities })
-    if (!direct && !await reserve()) break
-    const reviewed = direct ? { translation: direct } : await translateWithReview(ai, { ...item, abilities }, reserve)
+    if (!direct && !await reserve(slots)) continue
+    const reviewed = direct ? { translation: direct } : await translateWithReview(ai, { ...item, abilities }, reserve, cloudEditor)
     try {
       if (reviewed.error) throw reviewed.error
       if (eligibleForDiscord?.(item) && (reviewed.translation.description === FALLBACK_DETAIL || reviewed.translation.title === FALLBACK_TITLE)) {
@@ -884,7 +904,7 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
         translate: async item => {
           const direct = await directBrief(item)
           if (direct) return { translation: direct }
-          return await reserve() ? translateWithReview(ai, item, reserve) : undefined
+          return await reserve(slots) ? translateWithReview(ai, item, reserve, cloudEditor) : undefined
         },
       })
     } catch { console.warn('Published news update deferred') }
@@ -937,6 +957,7 @@ export async function runNewsCycle(storage, env, transport = fetch, now = Date.n
     await storage.delete('publisherSettings')
   }
   const cycle = await refresh(storage, env.AI, env.PUBLISH_SINCE, transport, now, clock, {
+    cloudEditor: env.AI_EDITOR === 'true',
     discordPublishSince: env.DISCORD_PUBLISH_SINCE,
     discordExistingIds: env.DISCORD_EXISTING_IDS,
     editPublished: !publisherError && env.DISCORD_PUBLISH_SINCE ? { env, transport } : undefined,
@@ -1039,10 +1060,11 @@ export class NewsStore {
     const discordBlocked = new Set(state?.discordBlocked ?? [])
     const paused = item => discordBacklog >= MAX_DISCORD_PREPARED && eligibleForDiscord(item) && !discordBlocked.has(item.id)
     const translationOverdue = overdue.some(item => !paused(item))
-    const quotaLimited = state?.attempts >= MAX_PER_DAY && !state.lastTranslationFailed &&
+    const quotaLimited = state?.attempts >= MAX_PER_DAY - (this.env.AI_EDITOR === 'true' ? 1 : 0) && !state.lastTranslationFailed &&
       state.day === utcDay(now)
     headers['x-feed-ai-attempts'] = String(state?.day === utcDay(now) ? state.attempts ?? 0 : 0)
     headers['x-feed-ai-limit'] = String(MAX_PER_DAY)
+    headers['x-feed-ai-editor'] = this.env.AI_EDITOR === 'true' ? 'enabled' : 'off'
     let issue
     if (staleSource) issue = 'source-stale'
     else if (untrusted) issue = 'source-untrusted'

@@ -11,6 +11,7 @@ enabled = true
 crons = []
 
 [vars]
+AI_EDITOR = "true"
 GUILD_CATALOG = "true"
 DISCORD_WEBHOOK_FALLBACK = "false"
 PUBLISH_SINCE = "2026-12-01T22:03:49Z"
