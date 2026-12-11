@@ -1,3 +1,4 @@
+import { localizedNote } from './localize.mjs'
 import { patchStatus } from '../forever-spell-icons/status.mjs'
 import { comparisonLine, spellRanks } from './comparisons.mjs'
 import { validTexture } from '../forever-spell-icons/spellbook.mjs'
@@ -605,6 +606,7 @@ function readableSections(article, status, entryTitle) {
   const isReissue = sections.some(section => section.key === 'general' && section.lines.some(line => clientReissue.test(line)))
   return sections.flatMap(section => {
     const lines = section.lines.flatMap(line => {
+      line = localizedNote(line)
       if (section.key === 'general') {
         if (tryCalculator.test(line)) {
           if (status === '🟢 Уже в игре' && sections.length > 1) return []
