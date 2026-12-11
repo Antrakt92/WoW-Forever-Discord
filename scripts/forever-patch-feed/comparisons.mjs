@@ -58,6 +58,21 @@ function comparison(before, after, unit, effect, rank) {
   return { text: (sign[tag] ?? '') + amounts + suffix + delta, compact: amounts + delta, tag }
 }
 
+// A source can name a whole rank range but quote values for only a few of its ranks.
+function missingRankNote(first, last, rows) {
+  if (!first || rows.length === last - first + 1) return ''
+  const gaps = []
+  let next = first
+  for (const { rank } of [...rows, { rank: last + 1 }]) {
+    if (rank - next > 2) gaps.push(next + '–' + (rank - 1))
+    else for (let i = next; i < rank; i++) gaps.push(String(i))
+    next = rank + 1
+  }
+  const numbers = gaps.length > 1 ? gaps.slice(0, -1).join(', ') + ' и ' + gaps.at(-1) : gaps[0]
+  const scope = last - first === rows.length ? 'ранга ' : 'рангов '
+  return 'Нет сравнения для ' + scope + numbers + '.'
+}
+
 function ranked(line, match, key) {
   const head = line.slice(0, match.index + match[0].length).trimEnd()
   const effect = direction(head, key)
@@ -75,7 +90,8 @@ function ranked(line, match, key) {
     rows.push({ rank, ...comparison(before, after, commonUnit, effect, rank) })
     if (!separator || separator.startsWith('.')) break
   }
-  return { head, rows, unit: commonUnit, tail: line.slice(byRank.lastIndex) }
+  const missing = missingRankNote(+match[1], +match[2], rows)
+  return { head, rows, unit: commonUnit, tail: line.slice(byRank.lastIndex), missing }
 }
 
 const measures = new Map([
@@ -114,7 +130,7 @@ export function spellRanks(line, key, abilities, render, dataOnly) {
     last = 'Ранг ' + same[1] + ' — ' + same[3] + ' без изменений'
     if (same[5]) last += '\n' + same[5][0].toUpperCase() + same[5].slice(1)
   }
-  return [title.filter(Boolean).join(' · '), label, ...rows.map(r => r.compact), ...last.split('\n').map(render)]
+  return [title.filter(Boolean).join(' · '), label, ...rows.map(r => r.compact), ...last.split('\n').map(render), parsed.missing]
     .filter(Boolean).join('\n')
 }
 
@@ -146,7 +162,8 @@ function parse(line, key) {
   if (!match) return
   const head = line.slice(0, match.index).trimEnd()
   const tail = line.slice(match.index + match[0].length)
-  if (/\d%?(?:,| и)$/iu.test(head) || /^, \d/u.test(tail)) return
+  // The last alternative is not the sole new value. Keep caps tied to their own qualifier.
+  if (/(?:\d%?(?:,| и)| (?:или|либо)|, до)$/iu.test(head) || /^, \d/u.test(tail)) return
   if (!head || /\d$|(?:снижен|повышен|увеличен|уменьшен)[а-я]* на$|(?:больше|меньше) на$/iu.test(head)) return
   const [, first, firstUnit] = match
   const [qualifier = '', other, otherUnit, instead, insteadUnit] = direct ? ['', ...match.slice(3)] : match.slice(3)
@@ -180,7 +197,7 @@ function renderClause(line, render, key) {
   if (!result) return render(line)
   const { head, rows, tail } = result
   if (rows.length > 1 || rows[0].rank) {
-    return [render(head), ...rows.map(row => row.text), ...(tail ? [render(tail)] : [])].join('\n')
+    return [render(head), ...rows.map(row => row.text), ...(tail ? [render(tail)] : []), result.missing].filter(Boolean).join('\n')
   }
   return render(head) + ' ' + rows[0].text + render(tail)
 }

@@ -512,11 +512,15 @@ test('Russian punctuation, narrow spaces, and typographical signs render as text
   assert.equal(parsed.sections[0].lines[0], '«Огонь» — −15%, 1–2 сек. × 3…')
 })
 
-test('lead with the actual change and preserve the separate client and snapshot dates', () => {
+test('lead with the change, distinguishing discovery from rollout without replaying capture details', () => {
   const preamble = 'Хотфикс к клиенту от 9 декабря, впервые замеченный в копии хотфиксов игровых миров, которую Raidbots сделал в 17:37 UTC 11 декабря.'
   const patch = article('<p>' + preamble + ' Blizzard не публиковала к нему заметок. Усилены щиты.</p>')
   const text = formatPatch(entry, patch)[0].embeds[0].description
-  assert.match(text, /Усилены щиты\.\n\nКлиент от 9 декабря\. Снимок Raidbots в 17:37 UTC 11 декабря\. Заметок Blizzard нет\./u)
+  assert.match(text, /Усилены щиты\.\n\nЗамечено 11 декабря\. Заметок Blizzard нет\./u)
+  assert.doesNotMatch(text, /Raidbots|клиент|снимок|UTC|9 декабря/iu)
+  const dated = formatPatch({ ...entry, title: 'Хотфикс, 11 декабря 2026 г.' }, patch)[0].embeds[0]
+  assert.match(dated.description, /Усилены щиты\.\n\nЗаметок Blizzard нет\./u)
+  assert.doesNotMatch(dated.description, /Замечено|Raidbots|Снимок|UTC/u)
   const other = article('<p>' + preamble + ' Другой контекст.</p>')
   assert.ok(formatPatch(entry, other)[0].embeds[0].description.includes(preamble + ' Другой контекст.'))
 })
@@ -529,12 +533,12 @@ test('a spell card uses the exact linked ability, one direction mark and the ori
     </li></ul></details>`)
   for (const emojis of [new Map([['spell_holy_powerwordshield', icon]]), new Map()]) {
     const [header, priest] = formatPatch(entry, parsed, Infinity, true, emojis)[0].embeds
-    assert.match(header.description, /Данные игры/u)
+    assert.match(header.description, /По данным игры/u)
     const name = emojis.size ? icon + '\u00a0Слово силы: Щит' : 'Слово силы: Щит'
     assert.equal(priest.description, [
       '🟢 **' + name + '** · Послушание', 'Поглощение урона',
       'Ранг 1 — 48 → **62** (+29,17%)', 'Ранг 9 — 769 → **822** (+6,89%)',
-      'Ранг 10 — 928 без изменений',
+      'Ранг 10 — 928 без изменений', 'Нет сравнения для рангов 2–8.',
     ].join('\n'))
   }
 })
@@ -547,7 +551,7 @@ test('a singular client snapshot keeps the status and individual rank changes in
   mage.lines = Array(30).fill(mage.lines[0])
   for (const limit of [Infinity, 6500]) {
     const payloads = formatPatch(entry, snapshot, limit, true)
-    assert.match(payloads[0].embeds[0].description, /^⚪ Данные игры · срок не подтверждён/u)
+    assert.match(payloads[0].embeds[0].description, /^⚪ По данным игры/u)
     for (const payload of payloads) {
       assert.ok(payload.embeds.length <= 10)
       assert.ok(Buffer.byteLength(JSON.stringify(payload)) <= limit)
@@ -558,4 +562,110 @@ test('a singular client snapshot keeps the status and individual rank changes in
     assert.equal(text.split('4-й ранг без изменений.').length - 1, 30)
     assert.doesNotMatch(text, /Ранг 2/u)
   }
+})
+
+test('older cache leads keep a different observation date and all rollout conditions', () => {
+  for (const time of ['в 03:29 UTC', 'между 20:47 и 20:54 UTC']) {
+    const lead = 'Хотфиксы к клиенту от 20 ноября, впервые замеченные 22 ноября ' + time +
+      ' в кэшах, которые присылают игровые миры. Blizzard не публиковала к ним заметок.'
+    const patch = article('<p>' + lead + ' После перезапуска серверов изменится стоимость.</p>')
+    const text = formatPatch({ ...entry, title: 'Хотфикс, 21 ноября 2026 г.' }, patch)[0].embeds[0].description
+    assert.match(text, /После перезапуска серверов изменится стоимость\.\n\nЗамечено 22 ноября\. Заметок Blizzard нет\./u)
+    assert.doesNotMatch(text, /в кэшах|UTC/u)
+  }
+})
+
+test('localized technical build preserves comparison date, build and scope; extra caveats prevent substitution', () => {
+  const fact = "A technical build: its game data is the same as the 2026-11-02 build's (1.60.1.70753). Talents, spells and items did not change."
+  const text = tail => formatPatch(entry, article('<p>' + fact + tail + '</p>'))[0].embeds[0].description
+  assert.match(text(''), /Техническая сборка.*1\.60\.1\.70753.*02\.11\.2026.*Таланты, заклинания и предметы не изменились\./u)
+  assert.ok(text(' Only on PTR.').includes('Only on PTR.'))
+})
+
+test('shortens only a known complete shield summary, retaining revised facts and conditions', () => {
+  const snapshot = 'Хотфикс к клиенту от 9 декабря, впервые замеченный в копии хотфиксов игровых миров, которую Raidbots сделал в 17:37 UTC 11 декабря. Blizzard не публиковала к нему заметок.'
+  const body = 'Слово силы: Щит, Щит маны, Защита от огня, Защита от магии льда, Ледяная преграда и Похищение жизни стали сильнее на низших рангах. Высший ранг каждого заклинания не изменился.'
+  const text = tail => formatPatch(entry, article('<p>' + snapshot + ' ' + body + tail + '</p>'))[0].embeds[0].description
+  assert.match(text(''), /Усилили пять щитов и «Похищение жизни» на младших рангах\. Максимальные ранги не изменились\./u)
+  assert.doesNotMatch(text(''), /\*\*Обновление\*\*/u)
+  assert.ok(text(' Только на PTR.').includes(body + ' Только на PTR.'))
+})
+
+test('talent change tags cannot run into the name of the ability or the next word', () => {
+  const block = article('<details data-class="mage"><summary>Маг</summary><ul>' +
+    '<li><a>Сила мысли</a><small class="note pn-shape">перемещено</small>: Ряд 2.</li>' +
+    '<li>Frost<small class="pn-shape">новый талант</small>: Бонус.</li>' +
+    '<li>Щит<small class="pn-shape">убрано</small>: Больше не изучается.</li>' +
+    '<li>Длительность 2<small>0</small> сек.</li></ul></details>')
+  assert.deepEqual(block.sections[0].lines, [
+    'Данные игры · Сила мысли (перемещено): Ряд 2.',
+    'Данные игры · Frost (новый талант): Бонус.',
+    'Данные игры · Щит (убрано): Больше не изучается.',
+    'Данные игры · Длительность 20 сек.',
+  ])
+})
+
+test('keep build details, avoiding redundant item cards and repeated technical prose', () => {
+  const text = 'Клиент от 1 декабря, прочитанный из его файлов: Blizzard не публиковала к нему заметок. Он записывает в сам клиент серверные хотфиксы от 17 ноября, и ни один талант, классовое заклинание, расовая способность или предмет не изменились.'
+  const input = tail => article('<p>' + text + ' Условие осталось.</p><details data-class="items"><summary>Предметы</summary><p>Ни один предмет не изменился.' + tail + '</p></details>')
+  const build = { ...entry, title: 'Сборка 1.60.1.71037, 1 декабря 2026 г.' }
+  const [first] = formatPatch(build, input(''))
+  assert.match(first.embeds[0].description, /серверные хотфиксы от 17 ноября/u)
+  assert.match(first.embeds[0].description, /Условие осталось/u)
+  assert.doesNotMatch(first.embeds[0].description, /прочитанный|Ни один предмет|Срок не указан/u)
+  assert.match(formatPatch(build, input(' Важная деталь.'))[0].embeds.map(e => e.description).join('\n'), /Важная деталь/u)
+})
+
+test('retain the exact qualifying detail in a one-change cache announcement', () => {
+  const source = 'Хотфиксы к клиенту от 17 ноября, впервые замеченные 18 ноября между 20:47 и 20:54 UTC в кэшах, которые присылают игровые миры. Blizzard не публиковала к ним заметок. '
+  const story = 'Предмет выпадает каждому участнику группы'
+  const note = '<section data-topic="quests"><h3>Задания</h3><ul><li>' + story + ', у которого есть задание.</li></ul></section>'
+  const one = article('<p>' + source + story + '.</p>' + note)
+  const before = structuredClone(one)
+  const [message] = formatPatch(entry, one)
+  assert.match(message.embeds[0].description, /каждому участнику группы, у которого есть задание/u)
+  assert.equal(message.embeds.map(e => e.description).join('\n').split(story).length, 2)
+  assert.deepEqual(one, before)
+})
+
+test('show provenance once per homogeneous class card and preserve mixed source attribution', () => {
+  const card = lines => formatPatch(entry, { official: [], sections: [
+    { key: 'mage', title: 'Маг', icon: SITE + '/icon/classicon_mage.jpg', lines },
+  ] })[0].embeds[1]
+  const data = ['Данные игры · Магия.', 'Данные игры · Огонь.']
+  const all = card(data)
+  assert.match(all.author.name, /Маг · Данные игры/u)
+  assert.doesNotMatch(all.description, /Данные игры/u)
+  const mixed = card([...data, 'Уточнение Blizzard.'])
+  assert.equal(mixed.author.name, 'Маг')
+  assert.match(mixed.description, /Данные игры · Магия/u)
+})
+
+test('archive labels, server dates and external calls to action stay separate from the facts', () => {
+  const report = article('<p>Все эти изменения уже в игре. Опробуй их в наших калькуляторах талантов: Друид, Охотник и Шаман.</p>' +
+    '<details data-class="mage"><summary>Маг</summary><ul><li>Урон повышен.<small class="pn-found">Этого нет в заметках Blizzard, найдено в игре.</small></li></ul></details>')
+  const [message] = formatPatch(entry, report)
+  assert.doesNotMatch(message.embeds[0].description, /калькуляторах|Все эти изменения/u)
+  assert.match(message.embeds[0].description, /Уже в игре/u)
+  assert.match(message.embeds[1].description, /повышен\. Этого нет/u)
+  const date = { ...entry, title: 'Объявлено на 10 ноября, 6 ноября 2026 г.' }
+  assert.match(formatPatch(date, report)[0].embeds[0].title, /Анонс от 6 ноября · изменения на 10 ноября/u)
+})
+
+test('keep long appended data lists distinct from the original notes without repeating a label per item', () => {
+  const section = {key:'items', title:'Предметы', lines:['Официальное описание.',
+    ...Array.from({ length: 15 }, (_, i) => 'Данные игры · Предмет ' + (i + 1) + '.')] }
+  const text = formatPatch(entry, { official: [], sections: [section] })[0].embeds.map(e => e.description).join('\n')
+  assert.match(text, /Предметы\*\*\n• Официальное описание\.\n\n\*\*Предметы · Данные игры\*\*\n• Предмет 1\./u)
+  assert.equal(text.match(/Данные игры/gu).length, 1)
+  assert.match(text, /Предмет 15\./u)
+})
+
+test('distinguish a recipe table placeholder from actual item rows', () => {
+  const body = '<details class="pn-recipes"><summary><h3>Рецепты с новыми реагентами (191)</h3></summary>' +
+    '<p class="pn-recipes-note">Все рецепты, у которых изменились реагенты, по данным игры: каждый реагент с количеством, а где оно изменилось, было → стало.</p>'
+  const text = detail => formatPatch(entry, article(body + detail + '</details>'))[0].embeds.map(e => e.description).join('\n')
+  assert.match(text(''), /191.+\n.*ForeverChanges/u)
+  assert.doesNotMatch(text(''), /каждый реагент с количеством/u)
+  assert.match(text('<p>На зелье нужно 2 травы.</p>'), /На зелье нужно 2 травы/u)
 })

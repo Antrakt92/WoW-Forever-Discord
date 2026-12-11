@@ -27,7 +27,7 @@ export async function newsFingerprint(embed) {
 }
 
 // An edit is never a new message. A lost PATCH response is recovered by the next GET.
-export async function checkedNewsEdit(transport, url, auth, { senderId, channel, messageId, bot, previousHash, embed }) {
+export async function checkedNewsEdit(transport, url, auth, { senderId, channel, messageId, bot, previousHash, pendingHash, embed }) {
   const call = (method, body) => transport(url, {
     method, redirect: 'manual', signal: AbortSignal.timeout(8000),
     headers: { ...auth, 'Content-Type': 'application/json' }, body,
@@ -50,7 +50,7 @@ export async function checkedNewsEdit(transport, url, auth, { senderId, channel,
     }
     const hash = await newsFingerprint(current)
     if (hash === desired) return Response.json({ id: messageId, hash })
-    if (phase === 'verify' || hash !== previousHash) return new Response(null, { status: 409 })
+    if (phase === 'verify' || hash !== previousHash && hash !== pendingHash) return new Response(null, { status: 409 })
     response = await call('PATCH', JSON.stringify({ embeds: [embed], allowed_mentions: { parse: [] } }))
   }
 }
@@ -107,10 +107,12 @@ export async function publishRequest(request, env, transport = fetch) {
       return new Response(null, { status: 400 })
     }
     if (request.method === 'PATCH') {
-      if (!/^[a-f0-9]{64}$/.test(card.previousHash)) return new Response(null, { status: 400 })
+      const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+      if (!digest(card.previousHash) || card.pendingHash !== undefined && !digest(card.pendingHash))
+        return new Response(null, { status: 400 })
       return checkedNewsEdit(transport, api + pathname, bot.auth, {
         senderId: application, channel: newsChannel, messageId: pathname.slice(messagePath.length + 1),
-        bot: true, previousHash: card.previousHash, embed: card.embeds[0],
+        bot: true, previousHash: card.previousHash, pendingHash: card.pendingHash, embed: card.embeds[0],
       })
     }
     body = JSON.stringify({ embeds: card.embeds, allowed_mentions: { parse: [] }, flags: 4096 })

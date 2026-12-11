@@ -16,13 +16,13 @@ const article = { id: '1', date: now - 1000, title: 'Время открытия
   sourceHash: 'first', image: 'https://wow.zamimg.com/uploads/blog/images/1.jpg' }
 const revised = { title: 'Открытие рейда перенесли на пятницу', description: 'В среду откроется только подземелье.' }
 
-async function fixture(useBot = false) {
+async function fixture(useBot = false, initial = article, catalog) {
   const data = new Map()
   const storage = {
     async get(k) { return structuredClone(data.get(k)) },
     async put(k, v) { data.set(k, structuredClone(v)) },
   }
-  const state = { published: [article], queue: [], receipts: [article.id], attempts: 0 }
+  const state = { published: [initial], queue: [], receipts: [initial.id], attempts: 0 }
   await storage.put('news', state)
   const log = { writes: [], reads: [], ai: 0 }
   const fetcher = async (url, opts) => {
@@ -42,7 +42,13 @@ async function fixture(useBot = false) {
   const config = useBot ? { ...env, ...botEnv, NEWS_PUBLISHER: {
     fetch: (url, opts) => publishRequest(new Request(url, opts), privateEnv, fetcher),
   } } : { ...env }
-  await publishNews(storage, config, [article], fetcher, now)
+  if (catalog) {
+    const publisher = config.NEWS_PUBLISHER
+    config.GUILD_CATALOG = 'true'
+    config.NEWS_PUBLISHER = { fetch: (url, opts) => url === 'https://guild.internal/links'
+      ? Response.json(catalog(JSON.parse(opts.body))) : publisher.fetch(url, opts) }
+  }
+  await publishNews(storage, config, [initial], fetcher, now, () => now)
   const source = { id: article.id, title: 'Raid postponed', date: article.date, body: 'Friday instead of Wednesday' }
   const sources = new Map([[article.id, source]])
   const opts = { now, fetcher, sourceHash: async () => 'second',
@@ -51,8 +57,92 @@ async function fixture(useBot = false) {
   return { storage, log, config, run, sources, source, state, fetcher }
 }
 
+const late = now + 15 * 60_000
+const retry = late + 5 * 60_000
+const hotfix = { title: 'WoW: Forever Hotfixes for January 2nd', date: article.date }
+const direct = 'https://us.forums.blizzard.com/en/wow/t/official/300/3'
+const detail = 'https://discord.com/channels/' + [guild, patchChannel, '123456789012345680'].join('/')
+async function lateFixture(bot) {
+  const queries = []
+  const f = await fixture(bot, { ...article, patchHint: hotfix }, data => {
+    queries.push(data)
+    return queries.length === 1 ? {} : { url: detail }
+  })
+  Object.assign(f.source, hotfix)
+  const check = stamp => f.run({ now: stamp, sourceHash: () => article.sourceHash })
+  return { ...f, check, queries }
+}
+
 for (const bot of [true, false]) {
   const name = bot ? 'private publisher' : 'legacy webhook'
+  test(name + ' retries a late patch link using the current source references without translating or reposting', async () => {
+    const { log, check, source, queries, storage } = await lateFixture(bot)
+    await check(late - 1)
+    assert.equal(queries.length, 1)
+    assert.deepEqual(queries[0].hint, hotfix)
+    source.sourceBlizzardLinks = [direct]
+    log.respond = () => { throw Error('disconnect') }
+    assert.equal(await check(late), false)
+    assert.deepEqual(queries[1], { channelId: newsChannel, links: [direct] })
+    assert.equal(await check(retry), true)
+    assert.equal(log.ai, 0)
+    assert.equal(log.reads.length, 2)
+    assert.deepEqual(log.writes.map(w => w.method), ['POST', 'PATCH'])
+    assert.ok(log.message.embeds[0].description.includes(detail))
+    assert.equal((await storage.get('discord-news')).receipts[article.id].linkCheck, undefined)
+  })
+
+  test(name + ' accepts a newer correction after Discord applied a late link but the response was lost', async () => {
+    const { log, check, run, state } = await lateFixture(bot)
+    log.respond = () => { throw Error('disconnect') }
+    assert.equal(await check(late), false)
+    delete log.respond
+    assert.equal(await run({ now: retry }), true)
+    assert.equal(log.ai, 1)
+    assert.equal(state.published[0].title, revised.title)
+    assert.deepEqual(log.writes.map(w => w.method), ['POST', 'PATCH', 'PATCH'])
+  })
+
+  test(name + ' retains the known pending baseline if a newer correction cannot be read back yet', async () => {
+    const { log, check, run, state } = await lateFixture(bot)
+    log.respond = () => { throw Error('disconnect') }
+    assert.equal(await check(late), false)
+    delete log.respond
+    log.read = () => new Response(null, { status: 503 })
+    assert.equal(await run({ now: retry }), false)
+    delete log.read
+    assert.equal(await run({ now: retry + 300000 }), true)
+    assert.equal(log.ai, 1)
+    assert.equal(state.published[0].title, revised.title)
+    assert.deepEqual(log.writes.map(w => w.method), ['POST', 'PATCH', 'PATCH'])
+  })
+
+  test(name + ' rechecks changed Blizzard references instead of replaying the old link blindly', async () => {
+    const { log, check, queries, source, state } = await lateFixture(bot)
+    log.respond = () => { throw Error('disconnect') }
+    assert.equal(await check(late), false)
+    delete log.respond
+    source.sourceBlizzardLinks = [direct]
+    assert.equal(await check(retry), true)
+    assert.deepEqual(queries.at(-1), { channelId: newsChannel, links: [direct] })
+    assert.equal(state.published[0].patchHint, undefined)
+    assert.equal(log.ai, 0)
+    assert.deepEqual(log.writes.map(w => w.method), ['POST', 'PATCH'])
+  })
+
+  test(name + ' refuses foreign edits even after a late link lost its response', async () => {
+    for (const change of [m => { m.embeds[0].description += ' вручную' }, m => { m.id = hook },
+      m => { m.channel_id = patchChannel }, m => { m.webhook_id = messageId }]) {
+      const { log, check, run } = await lateFixture(bot)
+      log.respond = () => { throw Error('disconnect') }
+      assert.equal(await check(late), false)
+      delete log.respond
+      change(log.message)
+      assert.equal(await run({ now: retry }), false)
+      assert.equal(log.writes.length, 2)
+    }
+  })
+
   test(name + ' edits only its own message and confirms the amended news before replacing the feed', async () => {
     const { run, log, storage, state, config } = await fixture(bot)
     if (!bot) Object.assign(config, botEnv)
@@ -160,6 +250,7 @@ test('publisher denies invalid edit requests before any Discord call', async () 
   const card = newsCard(article)
   const body = { ...card, previousHash: '0'.repeat(64) }
   for (const [url, payload, config] of [[path, body], [path + messageId, card], [path + messageId, { ...body, embeds: [] }],
+    [path + messageId, { ...body, pendingHash: 'invalid' }], [path + messageId, { ...body, pendingHash: ['0'.repeat(64)] }],
     [path + messageId, body, { ...privateEnv, DISCORD_BOT_FROM: '2999-01-01T00:00:00Z' }]]) {
     const response = await publishRequest(new Request(url, { method: 'PATCH', body: JSON.stringify(payload) }),
       config ?? privateEnv, () => assert.fail('Unexpected Discord call'))

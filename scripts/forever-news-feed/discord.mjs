@@ -1,9 +1,10 @@
-import { comparisonLine } from '../forever-patch-feed/comparisons.mjs'
+import { newsLines } from './layout.mjs'
 import { newsTransport, checkedNewsEdit, newsFingerprint } from '../forever-spell-icons/publisher.mjs'
 import { newsStatus } from '../forever-spell-icons/status.mjs'
 import { destinationVerified, discordBot, messageAuthor, publicationEndpoints } from '../forever-spell-icons/discord-bot.mjs'
 import { resolveEmojis } from '../forever-spell-icons/registry.mjs'
-import { abilityLine } from '../forever-spell-icons/ability-line.mjs'
+import { patchHint } from '../forever-spell-icons/patch-hint.mjs'
+import { abilityLine, classTextures, withClassIcons, findNamedAbilities } from '../forever-spell-icons/ability-line.mjs'
 
 const SNOWFLAKE = /^\d{17,20}$/
 const WEBHOOK = /^https:\/\/discord\.com\/api\/(?:v10\/)?webhooks\/(\d{17,20})\/[\w-]+$/
@@ -33,17 +34,9 @@ export function articleImage(url) {
     ? url : undefined
 }
 
-export function newsCard(article) {
+export function newsCard(article, { legacy = false } = {}) {
   if (!/^\d{1,16}$/.test(article.id)) throw new Error('Invalid Wowhead article ID')
-  const literal = text => text.replace(/[\\*_~|]/g, '\\$&')
-  const format = text => article.status ? comparisonLine(text, literal, 'news') : literal(text)
-  const lead = article.description
-  const points = (article.highlights ?? []).filter(point => point !== lead)
-  const lines = [
-    ...(article.status ? ['**' + article.status + '**', ''] : []),
-    ...(lead ? [format(lead), ...(points.length ? [''] : [])] : []),
-    ...points.map(point => '• ' + format(point)),
-  ]
+  const lines = newsLines(article, legacy)
   let description = lines.join('\n')
   if (description.length > MAX_DESCRIPTION) {
     const continuation = '\n\nПодробности на Wowhead.'
@@ -72,13 +65,18 @@ export function newsCard(article) {
   }
 }
 
-function withNewsEmojis(card, abilities, emojis) {
+export function newsTextures(card, abilities = []) {
+  const description = card.embeds[0].description ?? ''
+  return [...new Set([...classTextures(description), ...findNamedAbilities(description, abilities).map(a => a.texture)])]
+}
+
+export function withNewsEmojis(card, abilities, emojis) {
   const [embed] = card.embeds
-  if (!emojis?.size || !abilities?.length || !embed.description) return card
+  if (!emojis?.size || !embed.description) return card
   const lines = embed.description.split('\n')
   let remaining = MAX_DESCRIPTION - embed.description.length
   const description = lines.map(line => {
-    const decorated = abilityLine(line, abilities, emojis, value => value)
+    const decorated = withClassIcons(abilityLine(line, abilities, emojis, value => value), emojis)
     const cost = decorated.length - line.length
     if (cost > remaining) return line
     remaining -= cost
@@ -197,6 +195,7 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
   for (const article of additions.slice(0, space)) {
     state.queue[article.id] = { date: article.date, card: newsCard(article),
       links: article.sourceBlizzardLinks ?? [],
+      ...(article.patchHint && { hint: article.patchHint }),
       ...(article.abilities?.length && { abilities: article.abilities }),
       ...(article.sourceHash && { sourceHash: article.sourceHash }) }
   }
@@ -210,6 +209,7 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
     const card = newsCard(article)
     if (revision) {
       queued.links = article.sourceBlizzardLinks ?? []
+      queued.hint = article.patchHint
       queued.sourceHash = article.sourceHash
       queued.date = article.date
       repaired = true
@@ -367,9 +367,9 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
       continue
     }
     attempts++
-    const emojis = sender ? await resolveEmojis(env.NEWS_PUBLISHER ?? env.SPELL_EMOJIS, item.abilities?.map(ability => ability.texture)) : undefined
+    const emojis = sender ? await resolveEmojis(env.NEWS_PUBLISHER ?? env.SPELL_EMOJIS, newsTextures(item.card, item.abilities)) : undefined
     const card = withNewsEmojis(structuredClone(item.card), item.abilities, emojis)
-    await appendRelatedPatch(env, item.links, card)
+    const linked = await appendRelatedPatch(env, item.links, card, item.hint)
     item.sending = true
     item.sendingHook = activeId
     await storage.put(key, state)
@@ -383,6 +383,8 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
     const linkMatches = data?.embeds === undefined || data?.embeds?.[0]?.url === card.embeds[0].url
     if (response?.ok && linkMatches && confirmed(data, activeId, channel, sender)) {
       state.receipts[id] = { messageId: data.id, at: currentTime(), senderId: activeId,
+        ...(!linked && item.sourceHash && (item.links?.length || item.hint) && env.GUILD_CATALOG === 'true' &&
+          { linkCheck: currentTime() + 15 * 60_000 }),
         ...(item.sourceHash && { sourceHash: item.sourceHash, cardHash: await newsFingerprint(card.embeds[0]) }) }
       delete state.queue[id]
       sent++
@@ -439,13 +441,15 @@ export async function syncNewsIndex(env, storage, published, blocked = false) {
   await catalog(env, 'news', { items, ...(blocked && { blocked: true }) })
 }
 
-export async function appendRelatedPatch(env, links, card) {
-  if (!links?.length) return
-  const { url } = await catalog(env, 'links', { links }) ?? {}
+export async function appendRelatedPatch(env, links, card, hint) {
+  if (!links?.length && !hint) return
+  const { url } = await catalog(env, 'links', { links: links ?? [], ...(hint && { hint }) }) ?? {}
   if (!/^https:\/\/discord\.com\/channels\/\d{17,20}\/\d{17,20}\/\d{17,20}$/.test(url ?? '')) return
   const embed = card.embeds[0]
   const description = [(embed.description ?? ''), '[Подробнее в «Патчи и баланс»](' + url + ')'].filter(Boolean).join('\n\n')
-  if (description.length <= MAX_DESCRIPTION) embed.description = description
+  if (description.length > MAX_DESCRIPTION) return
+  embed.description = description
+  return true
 }
 
 function editSender(env, delivery, owner, now) {
@@ -460,10 +464,13 @@ function editSender(env, delivery, owner, now) {
   return { webhook: env.DISCORD_NEWS_WEBHOOK.replace('/api/webhooks/', '/api/v10/webhooks/') }
 }
 
+// An href can change without altering the source's plain text hash.
+const references = article => JSON.stringify([article.sourceBlizzardLinks ?? [], article.patchHint])
+
 // Only receipt-backed articles can be edited. Older receipts require an explicit verified
 // baseline from an editorial repair. Choosing a sender by date would break fallback posts.
 export async function reviseNewsCard(storage, env, state, article, updated,
-  { now = Date.now(), fetcher = fetch, previousCard, senderId } = {}) {
+  { now = Date.now(), fetcher = fetch, previousCard, senderId, linkOnly = false } = {}) {
   const delivery = await storage.get('discord-news')
   const channel = env.DISCORD_CHANNEL_ID
   const receipt = delivery?.receipts?.[article.id]
@@ -479,30 +486,41 @@ export async function reviseNewsCard(storage, env, state, article, updated,
   const previousHash = receipt.cardHash ?? (previousCard && await newsFingerprint(previousCard.embeds[0]))
   if (!previousHash) return false
   const pending = delivery.newsEdit
+  if (pending && (pending.id !== article.id || pending.article?.id !== article.id ||
+      pending.article.date !== article.date || pending.messageId !== messageId || pending.until <= now ||
+      pending.previousHash !== previousHash || pending.senderId && pending.senderId !== owner)) return false
   let embed
-  if (pending?.id === article.id && pending.sourceHash === updated.sourceHash && pending.messageId === messageId &&
-      pending.previousHash === previousHash) {
+  let pendingHash
+  if (pending && pending.sourceHash === updated.sourceHash && references(pending.article) === references(updated)) {
     embed = pending.embed
     updated = pending.article
+    pendingHash = pending.pendingHash
   } else {
-    const icons = bot && await resolveEmojis(env.NEWS_PUBLISHER ?? env.SPELL_EMOJIS,
-      updated.abilities?.map(ability => ability.texture))
-    const card = withNewsEmojis(newsCard(updated), updated.abilities, icons)
-    await appendRelatedPatch(env, updated.sourceBlizzardLinks, card)
+    const base = newsCard(updated)
+    const icons = bot && await resolveEmojis(env.NEWS_PUBLISHER ?? env.SPELL_EMOJIS, newsTextures(base, updated.abilities))
+    const card = withNewsEmojis(base, updated.abilities, icons)
+    // Late links may append to the exact original only. Never lose icons or change wording.
+    if (linkOnly && await newsFingerprint(card.embeds[0]) !== previousHash) return false
+    const linked = await appendRelatedPatch(env, updated.sourceBlizzardLinks, card, updated.patchHint)
+    if (linkOnly && !linked && !pending) return false
     embed = card.embeds[0]
+    // Discord may already have applied this exact candidate before the response was lost.
+    // A changed source can supersede it without accepting any other edit as a baseline.
+    if (pending?.senderId === owner && pending.embed?.url === embed.url && pending.sourceHash === pending.article.sourceHash)
+      pendingHash = await newsFingerprint(pending.embed)
   }
   const hash = await newsFingerprint(embed)
   const url = publicationEndpoints(webhook, bot).message(messageId)
   // Persist the precise candidate before the network call. An uncertain reply can be verified
   // without another translation, even if the model would have produced different wording.
-  delivery.newsEdit = { id: article.id, messageId, previousHash, sourceHash: updated.sourceHash,
+  delivery.newsEdit = { id: article.id, messageId, senderId: owner, previousHash, pendingHash, sourceHash: updated.sourceHash,
     article: updated, embed, until: now + 48 * ONE_HOUR }
   receipt.editRetry = now + FIVE_MINUTES
   await storage.put('discord-news', delivery)
   const response = bot && env.NEWS_PUBLISHER
-    ? await discord(newsTransport(env.NEWS_PUBLISHER, fetcher), url, 'PATCH', { previousHash, embeds: [embed] })
+    ? await discord(newsTransport(env.NEWS_PUBLISHER, fetcher), url, 'PATCH', { previousHash, pendingHash, embeds: [embed] })
     : await checkedNewsEdit(fetcher, url, bot?.auth, { senderId: owner, channel, messageId,
-      bot: Boolean(bot), previousHash, embed }).catch(() => undefined)
+      bot: Boolean(bot), previousHash, pendingHash, embed }).catch(() => undefined)
   const result = await response?.json().catch(() => undefined)
   if (!response?.ok || result?.id !== messageId || result.hash !== hash) {
     if (response?.status === 429) delivery.retryAt = receipt.editRetry = now + retryDelay(response, result)
@@ -516,6 +534,9 @@ export async function reviseNewsCard(storage, env, state, article, updated,
   }
   delete delivery.newsEdit
   delete receipt.editRetry
+  delete receipt.linkCheck
+  if ((updated.patchHint || updated.sourceBlizzardLinks?.length) && env.GUILD_CATALOG === 'true' &&
+      !embed.description?.includes('](https://discord.com/channels/')) receipt.linkCheck = now + 15 * 60_000
   Object.assign(receipt, { senderId: owner, sourceHash: updated.sourceHash, cardHash: hash })
   // Keep the new source hash and the revised RSS entry together across a Worker restart.
   const commit = async tx => {
@@ -558,21 +579,22 @@ export async function refreshPublishedNews(storage, env, state, sourceById,
         !editSender(env, delivery, receipt.senderId, now)) continue
     const hash = await sourceHash(item)
     if (hash === article.sourceHash) {
+      if (env.GUILD_CATALOG === 'true' && receipt.linkCheck &&
+          (delivery.newsEdit?.sourceHash === hash || !delivery.newsEdit && now >= receipt.linkCheck)) {
+        receipt.linkCheck = now + ONE_HOUR
+        await storage.put('discord-news', delivery)
+        const updated = { ...article, sourceBlizzardLinks: item.sourceBlizzardLinks, patchHint: patchHint(item, article.abilities) }
+        return reviseNewsCard(storage, env, state, article, updated, { now, fetcher, linkOnly: true })
+      }
       if (delivery.newsEdit?.id === item.id) {
         delete delivery.newsEdit
         await storage.put('discord-news', delivery)
       }
       continue
     }
-    let updated = delivery.newsEdit?.sourceHash === hash ? delivery.newsEdit.article : undefined
+    const candidate = delivery.newsEdit?.sourceHash === hash ? delivery.newsEdit.article : undefined
+    let updated = candidate && { ...candidate, patchHint: patchHint(item, candidate.abilities), sourceBlizzardLinks: item.sourceBlizzardLinks }
     if (!updated) {
-      const reviewed = await translate(item)
-      if (!reviewed) return
-      if (reviewed.error || reviewed.needsReview || !reviewed.translation?.description) {
-        receipt.editRetry = now + ONE_HOUR
-        await storage.put('discord-news', delivery)
-        return
-      }
       let abilities = []
       if (getAbilities) {
         try { abilities = await getAbilities(item) } catch {
@@ -581,8 +603,15 @@ export async function refreshPublishedNews(storage, env, state, sourceById,
           return
         }
       }
+      const reviewed = await translate({ ...item, abilities })
+      if (!reviewed) return
+      if (reviewed.error || reviewed.needsReview || !reviewed.translation?.description) {
+        receipt.editRetry = now + ONE_HOUR
+        await storage.put('discord-news', delivery)
+        return
+      }
       updated = { id: item.id, date: item.date, link: article.link, ...reviewed.translation, sourceHash: hash,
-        status: newsStatus(item), abilities, sourceBlizzardLinks: item.sourceBlizzardLinks,
+        status: newsStatus(item), abilities, patchHint: patchHint(item, abilities), sourceBlizzardLinks: item.sourceBlizzardLinks,
         image: item.image ?? article.image }
     }
     return reviseNewsCard(storage, env, state, article, updated, { now, fetcher })
@@ -625,7 +654,7 @@ export async function correctPublishedCard(storage, env, saved, fetcher) {
   let data = original?.ok && await original.json()
   let response = original
   if (matches(data) && data.embeds[0].description?.includes(defect) &&
-      data.embeds[0].description === newsCard(article).embeds[0].description && data.embeds[0].title === article.title) {
+      data.embeds[0].description === newsCard(article, { legacy: true }).embeds[0].description && data.embeds[0].title === article.title) {
     response = await discord(fetcher, url, 'PATCH', { embeds: [embed], allowed_mentions: { parse: [] } })
     data = response?.ok && await response.json()
   }

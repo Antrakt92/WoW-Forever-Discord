@@ -1,5 +1,55 @@
+import { classLabels } from '../forever-interactions/commands.mjs'
+import { quotedSpellName } from './quoted-spells.mjs'
+
 const emojiCode = /^<:wow_[0-9a-f]{24}:\d{17,20}>$/
+const classSlugs = new Map([...classLabels].map(([slug, name]) => [name, slug]))
+
+export const isClassName = name => classSlugs.has(name)
+
+// Limit class badges to section labels, never an incidental word or a name in a sentence.
+function classLabel(line) {
+  const match = /^(\s*(?:[•-]\s+)?)(\*\*|)(\p{L}+)\2(?=$|[.:](?:\s|$)|\s+[·—]\s)/u.exec(line)
+  const slug = match && classSlugs.get(match[3])
+  if (slug) return { texture: 'classicon_' + slug, start: match[1].length }
+}
+
+function classLabelsIn(line) {
+  // A tier token has an explicit, closed list. Don't decorate other names in prose.
+  const list = /^• (?:Harbinger|Sentinel|Warden) — (\p{L}+, \p{L}+, \p{L}+)\.$/u.exec(line)
+  if (list && list[1].split(', ').every(isClassName)) {
+    return [...line.matchAll(/\p{Script=Cyrillic}+/gu)].map(match =>
+      ({ start: match.index, texture: 'classicon_' + classSlugs.get(match[0]) }))
+  }
+  const label = classLabel(line)
+  return label ? [label] : []
+}
+
+export function classTextures(description) {
+  if (typeof description !== 'string') return []
+  return [...new Set(description.split('\n').flatMap(classLabelsIn).map(label => label.texture))]
+}
+
+export function withClassIcons(line, emojis) {
+  for (const { texture, start } of classLabelsIn(line).reverse()) {
+    const code = emojis?.get(texture)
+    if (typeof code === 'string' && emojiCode.test(code)) line = line.slice(0, start) + code + '\u00a0' + line.slice(start)
+  }
+  return line
+}
+
 const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+// These longer names do not appear in the class spellbook. A generic resurrection
+// and the Feral talent also share words with unrelated player abilities.
+function differentEffect(text, match, name) {
+  if (text.endsWith('Improved ', match.index)) return true
+  if (name === 'Гнев') return /Сила зверя:\s*$/u.test(text.slice(0, match.index))
+  if (name === 'Judgement') return text.startsWith(' of ', match.index + name.length)
+  if (name === 'Правосудие') return /^ (?:повиновения|ярости)(?!\p{L})/u.test(text.slice(match.index + name.length))
+  if (name === 'Воскрешение') return text.startsWith(' камнем души', match.index + name.length)
+  if (name === 'Растерзать') return text.startsWith(' противника', match.index + name.length)
+  return false
+}
 
 // Include ambiguous names and missing icons in the pattern. Otherwise a shorter
 // spell inside a longer name could silently receive the wrong icon.
@@ -12,11 +62,13 @@ function* abilityMatches(text, abilities, nameOf) {
   }
   if (!byName.size) return
   const names = [...byName.keys()].sort((a, b) => b.length - a.length)
-  const pattern = new RegExp(String.raw`(?<![\p{L}\p{M}\p{N}_])(?:` + names.map(escapeRegex).join('|') +
+  const pattern = new RegExp(String.raw`«([^«»\n]*)»|(?<![\p{L}\p{M}\p{N}_])(?:` + names.map(escapeRegex).join('|') +
     String.raw`)(?![\p{L}\p{M}\p{N}_])`, 'gu')
   for (const match of text.matchAll(pattern)) {
-    const ability = byName.get(match[0])
-    if (ability) yield { ability, index: match.index }
+    const quoted = match[1]
+    const ability = quoted === undefined ? byName.get(match[0]) :
+      byName.get(byName.has(quoted) ? quoted : quotedSpellName(quoted))
+    if (ability && !differentEffect(text, match, nameOf(ability))) yield { ability, index: match.index }
   }
 }
 

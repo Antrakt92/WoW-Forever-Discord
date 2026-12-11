@@ -4,6 +4,12 @@ import { normalizePercentUnits } from './balance.mjs'
 export function cleanProse(line) {
   if (typeof line !== 'string') return ''
   return line.replace(/[\p{Zs}]+/gu, ' ').trim()
+    .replace(/(?<!\p{L})Blizzard (подтвердил|объявил|выпустил|анонсировал)(?!\p{L})/gu, 'Blizzard $1а')
+    .replace(/(?<!\p{L})Б[аэ]рроу Дипс(?!\p{L})/gu, 'Barrow Deeps')
+    .replace(/(?<!\p{L})Хайджал Суммит(?!\p{L})/gu, 'Hyjal Summit')
+    .replace(/Хайжал Саммит/gu, 'Hyjal Summit')
+    .replace(/пластинчат(?:ых доспехах|ые доспехи)/gu, phrase => phrase.endsWith('ах') ? 'латах' : 'латы')
+    .replace(/на живых серверах/gu, 'на игровых серверах')
     .replace(/^(?:заголовок|headline|лид|краткое содержание|ключевые изменения|итог|резюме):\s+/iu, '')
     .replace(/^(?:#{1,4} )?([-•] )?\*\*([^*]+)\*\*$/u, '$1$2')
 }
@@ -12,7 +18,7 @@ export function cleanProse(line) {
 const fragments = /(?:\.{3}|…|[,;:–—→/-]|(?:^|\s)(?:и|или|но|чтобы|без|с|в|от|к|за|по|для|на|под|при|из|до|что|как|теперь|вместо|[а-яё]))[.!]?$/iu
 const generic = /^(?:(?:изменения|новости|хотфикс|обновление)(?: в| для| по)? (?:world of warcraft|wow):? forever|почему (?:цифры|значения) отличаются|что (?:это значит|изменилось)|(?:читайте|прочитайте|смотрите|подробности|подробнее).{0,55}на wowhead)[.!?]?$/iu
 const mojibake = /(?:[РС][\u0400-\u04ff\u0080-\u00bf\u2000-\u206f]){3}/u
-const broken = /истощение жизни войны|из кложи|(?:^| )\p{L}+ая (?:Potion|Flask|Elixir) |(?:Potion|Flask|Elixir) [А-ЯЁ]\p{L}* (?:теперь|требует)|щит mana shield|улучшени[ея] игрового опыта/iu
+const broken = /перезагрузк\p{L}* (?:последнего )?босса|(?:мы|я) (?:составил|подготовил|расскаж|собрал)|(?:до|вместо|было)\s*\)|(?:до|вместо)\s*\(было|окрутк\p{L}* охотник|репутационно закреп|эксплойтная перезагрузка|сухие пробежки|классовый тюнинг|situational utility|истощение жизни войны|из кложи|(?:^| )\p{L}+ая (?:Potion|Flask|Elixir) |(?:Potion|Flask|Elixir) [А-ЯЁ]\p{L}* (?:теперь|требует)|щит mana shield|улучшени[ея] игрового опыта/iu
 const unsupported = /[^\p{Script=Cyrillic}\p{Script=Latin}\p{P}\p{S}\p{Zs}0-9]|[\p{Script=Cyrillic}][\p{Script=Latin}]|[\p{Script=Latin}][\p{Script=Cyrillic}]|\uFFFD/u
 
 function complete(text) {
@@ -66,6 +72,11 @@ function* numbers(input, english) {
 // An unrelated count in the same article cannot substantiate a duration, rank or raid size.
 export function supportedProse(text, source = '') {
   if (typeof text !== 'string' || !complete(text)) return false
+  // Non-ASCII names can be legitimate (e.g. a guild). Require the actual
+  // source spelling before accepting a stray word from another language.
+  for (const [word] of text.matchAll(/\p{Script=Latin}+/gu)) {
+    if (/[^\x00-\x7f]/u.test(word) && !source.includes(word)) return false
+  }
   if (!/\d/.test(text)) return true
   const evidence = [...numbers(source, true)]
   for (const [amount, kind] of numbers(text, false)) {

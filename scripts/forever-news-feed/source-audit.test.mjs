@@ -96,7 +96,7 @@ test('keeps trap effects and respawn mechanics distinct from a generic dungeon h
   assert.equal(result.translated, 1)
   const [entry] = result.published
   assert.equal(entry.highlights.length, 3)
-  assert.match(entry.highlights[0], /Взрывная ловушка.+Удержания.+нескольких охотников.+ледяной ловушки/)
+  assert.match(entry.highlights[0], /Взрывная ловушка.+Удержания.+нескольких охотников.+«Ледяная ловушка».+нескольких охотников.+одной цели/)
   assert.match(entry.highlights[1], /стражи снова возрождаются вместе с генералом Драккисатом/)
   assert.match(entry.highlights[2], /Камни Сунтары.+удаление письма отменяет задание.+без повторного сопровождения/)
 })

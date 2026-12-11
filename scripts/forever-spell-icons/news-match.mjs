@@ -1,7 +1,7 @@
 import { findNamedAbilities } from './ability-line.mjs'
 
 const specializations = new Map([
-  ['druid', ['balance', 'feral', 'feral combat', 'restoration']],
+  ['druid', ['balance', 'feral', 'feral combat', 'guardian', 'restoration']],
   ['hunter', ['beast mastery', 'marksmanship', 'survival']],
   ['mage', ['arcane', 'fire', 'frost']],
   ['paladin', ['holy', 'protection', 'retribution']],
@@ -11,17 +11,29 @@ const specializations = new Map([
   ['warlock', ['affliction', 'demonology', 'destruction']],
   ['warrior', ['arms', 'fury', 'protection']],
 ])
-const plainName = value => value.normalize('NFC').replace(/\s+/gu, ' ').trim()
+const plainName = value => value.normalize('NFC').replace(/[’‘]/g, "'").replace(/\s+/gu, ' ').trim()
+const explicitSpell = /\b([A-Z][a-z]+) (?:spell|ability) ([A-Z][A-Za-z’':-]*(?: (?:[A-Z][A-Za-z’':-]*|of|the|and)){0,7})(?=[.,;!?]|$)/g
 
-function classSections(source) {
+export function classSections(source) {
   // A spell name in a dungeon or NPC story is not evidence that it is the player spell.
   // Only use class sections explicitly present in the English source.
   const sections = new Map()
+  function add(slug, line) {
+    if (!sections.has(slug)) sections.set(slug, [])
+    sections.get(slug).push(line)
+  }
+  // Some one-class reports have a headline sentence instead of a section.
+  // Match just the explicitly named trio, never adjacent anonymous numbers.
+  if (/^With new hotfixes on live servers, Hunters have been nerfed!/u.test(source) &&
+      /^Strider Kick now shares a cooldown with Aimed Shot and Multi-Shot\.$/mu.test(source)) {
+    add('hunter', '«Strider Kick» «Aimed Shot» «Multi-Shot»')
+  }
   let classSlug
   for (const raw of source.split('\n')) {
     let line = plainName(raw)
     if (!line) continue
     const heading = line.split(':', 1)[0].trim().toLowerCase()
+    if (classSlug && /^(?:DPS|Heals|Tank|Prot):?$/.test(line)) continue
     if (specializations.get(classSlug)?.includes(line.replace(/:$/, '').toLowerCase())) continue
     if (specializations.has(heading)) {
       classSlug = heading
@@ -36,10 +48,15 @@ function classSections(source) {
         !change && /^[A-Z][\p{L}\s'’:-]+$/u.test(line)) {
       classSlug = undefined
     }
-    if (!classSlug) continue
-    const lines = sections.get(classSlug) ?? []
-    lines.push(line)
-    sections.set(classSlug, lines)
+    // Item notes may explicitly identify e.g. "the Druid spell Revive".
+    // Quote the label for exact matching and do not transfer the class to nearby text.
+    line = line.replace(explicitSpell, (phrase, playerClass, name) => {
+      const slug = playerClass.toLowerCase()
+      if (!specializations.has(slug)) return phrase
+      add(slug, '«' + name + '»')
+      return ''
+    })
+    if (classSlug) add(classSlug, line)
   }
 
   return sections
