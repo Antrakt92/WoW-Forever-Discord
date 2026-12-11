@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { NewsStore, parseSource, refresh, runNewsCycle } from './worker.mjs'
+import { NewsStore, parseSource, refresh, runNewsCycle, translateArticle } from './worker.mjs'
 
 const cutoff = '2026-12-04T19:00:00Z'
 const date = 'Fri, 04 Dec 2026 19:56:00 GMT'
@@ -519,4 +519,72 @@ test('a current source image updates a queued article that has left the RSS wind
   assert.equal(posts.length, 2)
   assert.equal(posts[1].embeds[0].image.url, banner)
   assert.equal(prompts.length, 1)
+})
+
+test('preserves meaningful links and emphasis in a source summary without its reading prompt', () => {
+  const summary = '<a href="/news">Blackmaw Hold</a> opens <em>Friday</em> at 18:00. ' +
+    '<br><em><a href="/article">Continue reading »</a></em>'
+  const [article] = parseSource(rss(item(1, description(summary))))
+  assert.equal(article.context, 'Blackmaw Hold opens Friday at 18:00.')
+})
+
+test('filters stray scripts and unsubstantiated percentages written in words', async () => {
+  const result = await editorialFixture('Festival rewards', 'The festival grants 20% more reputation.',
+    'Праздничные награды\nЗа задания дают больше репутации.\n' +
+    '- За задания дают на 20 процентов больше репутации.\n' +
+    '- Получите бонус в 90 процентов.\n- Праздничное событие 시작.\n- Награда за участие مرحبا.')
+  assert.deepEqual(result.published[0].highlights, ['За задания дают на 20 процентов больше репутации.'])
+})
+
+test('makes rank-specific buffs readable with matched spell names, class and decimal amounts', async () => {
+  const change = (name, cap, low) => name + ' increased by ' + cap + '% at max rank and ' + low + '% at lower ranks.'
+  const body = ['Mage', change('Ice Barrier shield', 10, 20), change('Fire Ward and Frost Ward shields', 15, 30),
+    change('Mana Shield shield', 8, 20), 'Priest',
+    change('Power Word: Shield shield', 6.9, 30).replace(' and ', ', scaling down to '),
+    'Warlock', change('Drain Life health drain', 10, 20).replace(' and ', ', and ')].join('\n')
+  const response = ['Маги и жрецы получили усиления', 'Правки уже на серверах.',
+    '- Щиты Огненный щит и Ледяной щит мага усилены.', '- Щит Mana Shield мага усилен.',
+    '- Щит Слово силы: Щит жреца усилен.', '- Истощение жизни войны увеличен на 10%.'].join('\n')
+  const result = await translateArticle({ run: async () => ({ response }) }, { title: 'Shields buffed', body })
+  assert.deepEqual(result.highlights, [
+    'Маг. «Ледяная преграда» поглощает на 10% больше урона на максимальном ранге и на 20% больше на младших рангах.',
+    'Маг. «Защита от огня» и «Защита от магии льда» поглощают на 15% больше урона на максимальном ранге и на 30% больше на младших рангах.',
+    'Маг. «Щит маны» поглощает на 8% больше урона на максимальном ранге и на 20% больше на младших рангах.',
+    'Жрец. «Слово силы: Щит» поглощает на 6,9% больше урона на максимальном ранге и на 30% больше на младших рангах.',
+    'Чернокнижник. «Похищение жизни» вытягивает на 10% больше здоровья на максимальном ранге и на 20% больше на младших рангах.',
+  ])
+  const other = await translateArticle({ run: async () => ({ response: 'Новости игровых классов\nПравки уже на серверах.' }) },
+    { title: 'Balance changes', body: 'Warrior\n' + change('Mana Shield shield', 8, 20) })
+  assert.deepEqual(other.highlights, [])
+})
+
+test('filters the overview and unrelated sections from a mixed WoW Weekly before translation', async () => {
+  let input
+  const story = { title: 'Forever raids, Midnight delves - WoW Weekly', context: 'Midnight and Forever.',
+    body: ['Midnight and Forever.', 'World of Warcraft: Forever Raids Now Live!', 'Bring the amulet.',
+      'Get the World of Warcraft® Celebration Bundle Through 5 January', 'Purchase details.',
+      'Take up a Challenge in Midnight Season 3 Delves', 'PTR details.',
+      'Watch the WoW: Forever Podcast', 'Next episode in January.'].join('\n') }
+  const result = await translateArticle({ run: async (_, { messages }) => {
+    input = messages[1].content
+    return { response: 'Рейды открыты в WoW Forever\nТребуется амулет.\n- Вышел новый подкаст.\n- В Midnight доступны вылазки.\n- Вышел Mists of Pandaria Classic.' }
+  } }, story)
+  assert.match(input, /Bring the amulet/)
+  assert.match(input, /Next episode in January/)
+  assert.doesNotMatch(input, /Midnight|bundle|PTR details|Purchase/)
+  assert.deepEqual(result.highlights, ['Вышел новый подкаст.'])
+})
+
+test('corrects the title and lead for a confirmed live shield buff without guessing other rollout times', async () => {
+  const title = 'Mage and Priest Shields Buffed in Latest Hotfixes'
+  const body = 'With hotfixes that are now on live servers, shields from Mages and Priests have been buffed.\n' +
+    'Mage\nMana Shield shield increased by 8% at max rank and 20% at lower ranks.'
+  const wrong = { run: async () => ({ response: 'Маги и жрецы потеряют щиты\nОслабления ожидаются завтра.' }) }
+  const corrected = await translateArticle(wrong, { title, body })
+  assert.equal(corrected.title, 'В WoW Forever усилили щиты магов и жрецов')
+  assert.equal(corrected.description, 'Правки уже действуют на игровых серверах.')
+  assert.equal(corrected.highlights.length, 1)
+  const future = await translateArticle({ run: async () => ({ response: 'Маги и жрецы получат усиление\nПравки ожидаются завтра.' }) },
+    { title, body: body.replace('are now', 'will be') })
+  assert.equal(future.description, 'Правки ожидаются завтра.')
 })

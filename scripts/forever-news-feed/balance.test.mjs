@@ -116,3 +116,15 @@ test('a discarded tuning number still leaves verified qualitative and ordinary p
   assert.equal(fallback.title, 'Изменения баланса WoW Forever')
   assert.match(fallback.description, /условия изменений приведены в оригинале/)
 })
+
+test('rejects reversed colloquial damage, compound targets, mixed metrics and negative qualifiers', () => {
+  const evidence = balanceEvidence('Frost Breath damage reduced by 10%.\nPoison Spray damage increased by 10%.')
+  for (const bad of [
+    'Урон Frost Breath поднялся на 10%.', 'Урон Frost Breath вырос на 10 процентов.',
+    'Урон Frost Breath и Poison Spray снижен на 10%.', 'Урон и здоровье Frost Breath снижены на 10%.',
+    'Урон Frost Breath не был снижен на 10%.', 'Урон Frost Breath снижен на 10% в ПвП.',
+    'Урон Frost Breath увеличился на 10 %.', 'Урон Frost Breath стал на 10% мощнее.',
+    'Урон Frost Breath и Poison Spray не изменился на 10%.',
+  ]) assert.equal(evidence.supports(bad), false, bad)
+  assert.equal(evidence.supports('Урон Frost Breath снижен на 10 процентов.'), true)
+})

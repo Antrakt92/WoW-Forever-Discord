@@ -3,7 +3,7 @@ import { discordBot } from '../forever-spell-icons/discord-bot.mjs'
 import { identifiedNewsAbilities, newsClasses } from '../forever-spell-icons/news-match.mjs'
 import { spellbookLookup } from '../forever-spell-icons/spellbook-cache.mjs'
 import { articleImage, discordWebhookVerified, publishNews, readArchivedReceipt } from './discord.mjs'
-import { balanceEvidence } from './balance.mjs'
+import { balanceEvidence, normalizePercentUnits } from './balance.mjs'
 import { activeHolds, holdHealth, reportOverdueHolds, updateHolds } from './holds.mjs'
 
 const SOURCE = 'https://www.wowhead.com/news/rss/forever'
@@ -41,8 +41,8 @@ const RSS_FIELDS = new Set(['title', 'link', 'pubDate'])
 const ARTWORK_FIELDS = ['media:content', 'enclosure', 'media:thumbnail']
 
 function articleContext(html) {
-  return decodeXml(html.split(/<em(?:\s|>)|<a(?:\s|>)/i, 1)[0].replace(/<[^>]*>/g, ' '))
-    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 480)
+  return articleBody(html).replace(/\s+/g, ' ')
+    .replace(/\b(?:read more|continue reading)\s*(?:»|…|\.\.\.)?$/i, '').trim().slice(0, 480)
 }
 
 function articleBody(html) {
@@ -298,7 +298,7 @@ const protectedTerms = [
   [/(?<!frostbolt )\bvolley\b/i, /град\p{L}* стрел/iu],
 ]
 
-const percentages = text => Array.from(text.matchAll(/\d+(?:[.,]\d+)?\s*%/gu), ([value]) =>
+const percentages = text => Array.from(normalizePercentUnits(text).matchAll(/\d+(?:[.,]\d+)?\s*%/gu), ([value]) =>
   value.replace(/\s/gu, '').replace(',', '.'))
 
 function verifiedFacts(title, body = '') {
@@ -351,24 +351,58 @@ function verifiedFacts(title, body = '') {
   return facts
 }
 
+const outsideForever = /\b(?:Midnight|MoP Classic|Mists of Pandaria Classic|Season of Discovery|Burning Crusade Classic|Celebration Bundle|Take a Timewalk Down Memory Lane)\b|Асталор|Миднайт/iu
+
+// WoW Weekly mixes several games in the headline and introduction. Only keep clearly
+// delimited Forever sections when there is a separate heading for a different product.
+function weeklySections(title, body) {
+  if (!body || !/\bWoW Weekly\b/i.test(title) || !/\bForever\b/i.test(title)) return
+  const selected = []
+  let active = false
+  let mixed = false
+  for (const line of body.split('\n')) {
+    if (line.length <= 160 && !/[.?]$/.test(line)) {
+      if (outsideForever.test(line)) {
+        mixed = true
+        active = false
+      } else if (/\b(?:WoW|World of Warcraft):? Forever\b/i.test(line)) {
+        active = true
+      }
+    }
+    if (active) selected.push(line)
+  }
+  if (mixed && selected.length) return selected.join('\n')
+}
+
 export async function translateArticle(ai, { title, context, body }) {
+  const weekly = weeklySections(title, body)
+  if (weekly) {
+    title = 'WoW Weekly — WoW: Forever'
+    context = undefined
+    body = weekly
+  }
   const rollout = stagedHotfixNotice(body)
+  const liveShields = /^Mage and Priest Shields Buffed\b/i.test(title) &&
+    /^With hotfixes that are now on live servers, shields from Mages and Priests have been buffed\./i.test(body)
   const source = [title, context, body].filter(Boolean).join('\n')
   const terms = glossary.filter(([pattern]) => pattern.test(source))
   const balance = balanceEvidence(body, terms)
   const facts = [...balance.facts, ...verifiedFacts(title, body)]
   const names = terms.map(([, name]) => name).filter(Boolean).join('; ')
   const sourcePercentages = new Set(percentages(source))
-  const supported = (line, reference = source) => protectedTerms.every(([english, translated]) =>
-    !translated.test(line) || english.test(reference)) && percentages(line).every(value => sourcePercentages.has(value)) &&
+  const supported = (line, reference = source) =>
+    !(weekly && outsideForever.test(line)) &&
+    protectedTerms.every(([english, translated]) =>
+      !translated.test(line) || english.test(reference)) && percentages(line).every(value => sourcePercentages.has(value)) &&
     balance.supports(line) &&
-    !Array.from(line.matchAll(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu), ([word]) => word)
+    !Array.from(line.matchAll(/(?:(?![\p{Script=Cyrillic}\p{Script=Latin}])\p{L})+/gu), ([word]) => word)
       .some(word => !reference.includes(word))
   const result = await ai.run(MODEL, {
     messages: [
       {
         role: 'system',
         content: 'Write a natural Russian gaming news headline for experienced World of Warcraft players. ' +
+          'Cover WoW Forever only in multi-game roundups. Skip other game editions and unrelated store promotions. ' +
           'Use idiomatic Russian, agree adjectives with their nouns, and rewrite English word order, passive voice and puns where needed. ' +
           'Line 1: a standalone Russian headline up to 140 characters. ' +
           (body ? 'Line 2: one or two Russian sentences that explain what happened, where and why it matters, up to 300 characters. ' +
@@ -419,7 +453,7 @@ export async function translateArticle(ai, { title, context, body }) {
   if (body) {
     const [generatedHeadline, ...lines] = response.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
     const headlineSource = protectedTerms.some(([english]) => english.test(title)) ? title : source
-    const derivedHeadline = facts.find(fact => fact.headline)?.headline
+    const derivedHeadline = liveShields ? 'В WoW Forever усилили щиты магов и жрецов' : facts.find(fact => fact.headline)?.headline
     const headline = derivedHeadline ?? (safeTranslation(generatedHeadline) && supported(generatedHeadline, headlineSource)
       ? generatedHeadline : generatedHeadline && !balance.supports(generatedHeadline) ? 'Изменения баланса WoW Forever' : undefined)
     if (!headline) throw new Error('Invalid Russian headline')
@@ -428,10 +462,11 @@ export async function translateArticle(ai, { title, context, body }) {
     const supportedDetail = (line, limit) => safeTranslation(line, limit) && supported(line) &&
       !facts.some(fact => fact.topic.test(line))
     const rawPoints = lines.filter(line => bullets.test(line)).map(line => line.replace(bullets, '').trim())
-    const points = [...new Set(rawPoints.flatMap(line => balance.known ? line.split(/;\s+/u) : [line])
-      .filter(line => supportedDetail(line, 600) && line !== headline))]
+    const points = rawPoints.flatMap(line => balance.known ? line.split(/;\s+/u) : [line])
+      .filter(line => supportedDetail(line, 600) && line !== headline)
     const balanceRejected = [lead, ...rawPoints].some(line => line && !balance.supports(line))
-    const description = supportedDetail(lead, 300) && !bullets.test(lead) && lead !== headline ? lead :
+    const description = liveShields ? 'Правки уже действуют на игровых серверах.' :
+      supportedDetail(lead, 300) && !bullets.test(lead) && lead !== headline ? lead :
       points.find(point => point.length <= 300) ?? facts[0]?.text ?? rollout ??
         (balanceRejected ? 'Числа и условия изменений приведены в оригинале Wowhead.' : undefined)
     if (!description && !points.length) throw new Error('Missing Russian news digest')
