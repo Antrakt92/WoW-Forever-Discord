@@ -2,7 +2,7 @@
 
 [Русский](SETUP.ru.md) · [Overview](../README.md)
 
-This project posts **Russian** summaries and patch notes. Run `node --test` using Node.js 24 from the repository root for offline checks. The optional `node scripts/check-sources.mjs` reads public feeds and spellbooks without contacting Discord or Workers AI.
+This project posts **Russian** summaries and patch notes. With Node.js 24, run `node --test "scripts/forever-*/*.test.mjs"` from the repository root. This checks the source tree and skips any deployment copy under `local/`. The optional `node scripts/check-sources.mjs` reads public feeds and spellbooks without contacting Discord or Workers AI.
 
 For deployment, prepare a Discord application, access to manage your guild and channels, Cloudflare Workers with Durable Objects and Workers AI, and an authenticated Wrangler CLI. Check your account limits before scheduling jobs.
 
@@ -14,7 +14,7 @@ Create one incoming webhook per channel. Treat webhook URLs as secrets. Install 
 
 ## 2. Configure a deployment copy
 
-1. Copy the complete `scripts` tree to the ignored `local/scripts` directory. Keep all sibling modules together, including command definitions. Refresh this copy when updating the project.
+1. Copy the complete `scripts` tree to the ignored `local/scripts` directory. Keep all sibling modules together, including command definitions. When updating, merge source changes into this copy and recheck your local IDs, emoji mappings and `wrangler.toml` files before deployment.
 2. In both `forever-patch-feed` and `forever-news-feed`, copy `wrangler.example.toml` to `wrangler.toml`. Pick unique service names. Leave `crons = []` during setup. Keep the patch Worker private. To serve a public RSS feed, configure an HTTPS address for the news Worker and use `/rss.xml`.
 3. Replace all placeholder IDs in the deployment copy.
 
@@ -25,7 +25,7 @@ Create one incoming webhook per channel. Treat webhook URLs as secrets. Install 
 | News | Set `DISCORD_CHANNEL_ID` to the news channel. Point the `NEWS_PUBLISHER` service binding at the private patch Worker. |
 | Both | Set `PUBLISH_SINCE` in UTC. Set `DISCORD_PUBLISH_SINCE` for news. Check `BLIZZARD_PUBLISH_SINCE`, `BLIZZARD_STANDALONE_SINCE` and `PATCH_EDITORIAL_SINCE` for patches. Replace the sample dates before enabling schedules to avoid importing an archive. |
 
-For webhook delivery, keep `DISCORD_BOT_FROM = ""` and set `PATCH_SPELL_ICONS_SINCE = ""`. Before enabling fallback webhook emojis, replace the three example entries in `spellEmojis` in `forever-patch-feed/format.mjs`. The bot uses its own application emoji inventory.
+Leave `DISCORD_BOT_FROM = ""` for webhook delivery. The template also leaves `PATCH_SPELL_ICONS_SINCE = ""` to disable static webhook emojis. To use them, replace the three examples in `spellEmojis` in `forever-patch-feed/format.mjs` and set this cutoff in UTC. The bot uses its own application emoji inventory independently of this cutoff.
 
 ## 3. Store secrets and start the feeds
 
@@ -37,19 +37,21 @@ Use Cloudflare secrets through Wrangler's hidden prompt or the dashboard. Keep v
 | News | `DISCORD_NEWS_WEBHOOK` |
 | Interactions | None. The signature verification key is public. |
 
-Run `wrangler deploy --dry-run --env=` in each service directory. Configure secrets for the selected service name and deploy with `wrangler deploy --env=`. Deploy patches first, then news. Double-check destinations and cutoffs. Use isolated state, webhooks and environments for tests. Do not repoint an existing delivery queue at another channel.
+In each feed directory under `local/scripts`, run `wrangler deploy --dry-run --env=` with your local `wrangler.toml`. Configure secrets for the selected service name and deploy with `wrangler deploy --env=`. Deploy patches first, then news. Double-check destinations and cutoffs. Use isolated state, webhooks and environments for tests. Do not repoint an existing delivery queue at another channel.
 
-Stop any previous publishers for the same feeds. Under `[triggers]`, set `crons = ["*/15 * * * *"]` for patches and `crons = ["*/5 * * * *"]` for news. Redeploy. Check scheduled runs in Observability and verify the first real post and the next cycle for duplicates.
+If migrating news from BotGG, follow the [handover steps](../scripts/forever-news-feed/README.md#moving-from-botgg-to-direct-discord-delivery) first. Stop previous publishers before enabling direct delivery. Under `[triggers]`, set `crons = ["*/15 * * * *"]` for patches and `crons = ["*/5 * * * *"]` for news. Redeploy. Check scheduled runs in Observability and verify the first real post and the next cycle for duplicates.
 
-For bot delivery, verify the bot identity and access in both channels before setting the UTC `DISCORD_BOT_FROM` cutover in the private Worker. Redeploy it. Keep the old webhooks for updates and reconciliation of existing posts.
+Before switching to the bot, verify its identity and access in both channels. For a one-time check, keep `GUILD_CATALOG = "true"` on the private patch Worker, set `DISCORD_BOT_PROBE` to a fresh label (1–40 lowercase ASCII letters, digits or hyphens) and redeploy. The probe reads Discord metadata after a successful patch sync. **The scheduled cycle can still publish posts and alerts.** Check the `Bot preflight` log. A 200 for a channel confirms visibility. Verify posting permissions separately.
+
+Set `DISCORD_BOT_FROM` in UTC on the private Worker and redeploy. The cutoff applies to source dates. Older queued items still use the webhook. Moving the cutoff into the future switches new posts back to the webhook while both feeds keep running. Keep the old webhooks for updates and reconciliation.
 
 ## 4. Optional commands and subscriptions
 
-Set `GUILD_CATALOG = "true"` on both services. The catalog uses confirmed posts. In `forever-interactions`, copy the example TOML as above. Point `PUBLISHER` at the private patch Worker. Configure the same `DISCORD_BOT_ID`, `DISCORD_GUILD_ID` and `DISCORD_ALERT_CHANNEL_ID`. Set `DISCORD_PUBLIC_KEY` to the application's 64-character hex public key from Discord General Information. Set `DISCORD_CHANNEL_IDS` to the comma-separated news and patch channel IDs and `DISCORD_OFFICER_ROLE_IDS` to the allowed staff role IDs.
+Set `GUILD_CATALOG = "true"` on both services. The catalog uses confirmed posts. In `local/scripts/forever-interactions`, copy the example TOML as above and choose a unique Worker name. Point `PUBLISHER` at the private patch Worker. Configure the same `DISCORD_BOT_ID`, `DISCORD_GUILD_ID` and `DISCORD_ALERT_CHANNEL_ID`. Set `DISCORD_PUBLIC_KEY` to the application's 64-character hex public key from Discord General Information. Set `DISCORD_CHANNEL_IDS` to the comma-separated news and patch channel IDs and `DISCORD_OFFICER_ROLE_IDS` to the allowed staff role IDs.
 
-Expose only this command Worker at a dedicated HTTPS address. Deploy it and set the Discord Interactions Endpoint URL to its `/interactions` path. Confirm the signed PING succeeds. If the application already handles other interactions, integrate the handlers before replacing its endpoint.
+Expose the command Worker at its own HTTPS address. Keep the patch Worker private. If the application already handles other interactions, integrate the handlers before replacing its endpoint. Deploy the command Worker and set the Discord Interactions Endpoint URL to `/interactions` on this host, without a trailing slash or query string. Confirm the signed PING succeeds.
 
-Register each object exported by [commands.mjs](../scripts/forever-interactions/commands.mjs) individually via [Discord's guild commands API](https://docs.discord.com/developers/interactions/application-commands). Use a trusted administrative process and the app's bot authorization. Inspect existing commands first to avoid replacing names you already use. Grant the staff role access to `/статус` under Server Settings → Integrations. The handler also requires the staff channel and an officer role.
+Register the objects in the `commands` array from [commands.mjs](../scripts/forever-interactions/commands.mjs) individually via [Discord's guild commands API](https://docs.discord.com/developers/interactions/application-commands). Use a trusted administrative process and the app's bot authorization. Inspect existing commands first to avoid replacing names you already use. Check the registered list after the update. Grant the staff role access to `/статус` under Server Settings → Integrations. The handler also requires the staff channel and an officer role.
 
 | Command | Result |
 | --- | --- |
@@ -60,12 +62,12 @@ Register each object exported by [commands.mjs](../scripts/forever-interactions/
 | `/подписки классы:off` | Stop direct messages |
 | `/статус` | Staff-only check of feed timestamps |
 
-Direct messages default to off. To enable them, set `DISCORD_DMS_ENABLED = "true"` on the patch Worker. Members must opt in and permit DMs. The service stores user IDs, selections, timestamps and delivery state. Unsubscribing retains the last interaction ID under the user's key so replaying an old request cannot restore the subscription.
+Direct messages default to off. Wait until `DISCORD_BOT_FROM` has taken effect. Set `DISCORD_DMS_ENABLED = "true"` on the patch Worker and redeploy. Members must opt in and permit DMs. The service stores user IDs, selections, timestamps and delivery state. Unsubscribing retains the last interaction ID under the user's key so replaying an old request cannot restore the subscription.
 
-For a one-time read-only check, set `DISCORD_BOT_PROBE` on the private service to a fresh label (1–40 lowercase ASCII letters, digits or hyphens). Check the `Bot preflight` log. A 200 confirms channel visibility only. Verify posting separately. Subscriptions require an active `DISCORD_BOT_FROM`. After a successful check, alarms process up to two recipients at a time with a minimum ten-second delay between batches.
+A successful patch sync schedules a subscription check when DMs are active. Each alarm handles up to two recipients. Subsequent batches wait at least ten seconds. Setting `DISCORD_BOT_PROBE` alone does not start delivery.
 
 ## 5. Troubleshooting
 
 If Discord may have accepted a post, check the channel before retrying. Follow the [news delivery guide](../scripts/forever-news-feed/README.md) or [patch recovery guide in Russian](../scripts/forever-patch-feed/README.md). Pause a feed by restoring an empty cron list and redeploying that Worker. Preserve state and receipts.
 
-To pause DMs as well, set `DISCORD_DMS_ENABLED = "false"` and redeploy the private service. Pending alarms can otherwise continue for up to 30 minutes after the last successful check.
+To pause DMs as well, set `DISCORD_DMS_ENABLED = "false"` and redeploy the private service. Pending alarms can otherwise continue for up to 30 minutes after the last successful patch sync.

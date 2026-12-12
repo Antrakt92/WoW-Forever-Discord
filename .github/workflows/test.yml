@@ -12,7 +12,11 @@ jobs:
           git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
       - name: Run offline tests
         run: |
           node --version
-          node --test scripts/forever-*/*.test.mjs
+          node --test "scripts/forever-*/*.test.mjs"

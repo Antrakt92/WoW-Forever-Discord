@@ -18,8 +18,8 @@ const MAX_REQUESTS = 40
 const MAX_OFFICIAL_REQUESTS = 16
 const MAX_SOURCE_RUN_BYTES = 12 * 1024 * 1024
 const MAX_OFFICIAL_RUN_BYTES = 4 * 1024 * 1024
-const MAX_SOURCE_PAGE_BYTES = 3 * 1024 * 1024
-const MAX_RSS_BYTES = 512 * 1024
+export const MAX_SOURCE_PAGE_BYTES = 3 * 1024 * 1024
+export const MAX_RSS_BYTES = 512 * 1024
 const MAX_ARTICLE_SNAPSHOT = 96 * 1024
 const COMPACT_MESSAGE_BYTES = 6500
 const INBOX_SCAN_SIZE = 200
@@ -48,7 +48,7 @@ async function source(url, { allowMissing, label = 'ForeverChanges', ...options 
   return response
 }
 
-function sourceReader(budget = MAX_SOURCE_RUN_BYTES, label = 'ForeverChanges') {
+export function sourceReader(budget = MAX_SOURCE_RUN_BYTES, label = 'ForeverChanges') {
   let total = 0
   return async (response, limit) => {
     if (!response.body) throw new Error(`${label} response body is missing`)

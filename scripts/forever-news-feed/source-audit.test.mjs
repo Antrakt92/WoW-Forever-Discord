@@ -634,6 +634,37 @@ test('quality review respects daily and per-cycle caps, preserving verified fall
   }
 })
 
+test('keeps visible words separate and excludes hidden markup from text and forum links', () => {
+  const root = 'https://us.forums.blizzard.com/en/wow/t/'
+  const hidden = '<!-- note --><style>hidden</style><script> ' + root + '123 </script>'
+  const story = parseSource(rss(item(1, body('Raid' + hidden + 'opens. ' + root + '456'))))[0]
+  assert.equal(story.body, 'Raid opens. ' + root + '456')
+  assert.deepEqual(story.sourceBlizzardLinks, [root + '456'])
+})
+
+for (const [field, wrap] of [['context', description], ['body', body]]) {
+  test('ignores literal template tags in text elements inside hidden ' + field, () => {
+    const root = 'https://us.forums.blizzard.com/en/wow/t/'
+    for (const element of ['textarea', 'title']) {
+      for (const literal of ['<template>', '</template>']) {
+        const hidden = '<template><' + element + '>' + literal + '</' + element + '>old ' + root + '123 </template>'
+        const story = parseSource(rss(item(1, wrap('Raid' + hidden + 'opens. ' + root + '456'))))[0]
+        assert.equal(story[field], 'Raid opens. ' + root + '456')
+        assert.deepEqual(story.sourceBlizzardLinks, [root + '456'])
+      }
+    }
+  })
+
+  test('drops nested templates and their links without losing visible ' + field, () => {
+    const root = 'https://us.forums.blizzard.com/en/wow/t/'
+    const hidden = '<template id="preview">Old buff <TEMPLATE><a href="' + root + '123">old</a></TEMPLATE>' +
+      ' ' + root + '234 </template>'
+    const story = parseSource(rss(item(1, wrap('Raid' + hidden + 'opens. <a href="' + root + '456">Details</a>'))))[0]
+    assert.equal(story[field], 'Raid opens. Details')
+    assert.deepEqual(story.sourceBlizzardLinks, [root + '456'])
+  })
+}
+
 test('extracts only explicit official forum topics and posts, keeping at most six distinct original links', async () => {
   const root = 'https://us.forums.blizzard.com/en/wow/t/'
   const post = root + 'hotfixes/1234/5'
