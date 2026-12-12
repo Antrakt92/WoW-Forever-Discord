@@ -54,6 +54,31 @@ function articleContext(html) {
     .replace(/\b(?:read more|continue reading)\s*(?:»|…|\.\.\.)?$/i, '').trim().slice(0, 480)
 }
 
+// Templates can nest. Ignore their contents before reading tooltip edits or links.
+function withoutTemplates(html) {
+  if (!/<template\b/i.test(html)) return html
+  let depth = 0
+  let start = 0
+  let visible = ''
+  let textElement
+  for (const tag of html.matchAll(XML_TAGS)) {
+    const name = tag[2]?.toLowerCase()
+    // In a text element </template> is literal text, even inside a template.
+    if (textElement) {
+      if (tag[1] && name === textElement) textElement = undefined
+      continue
+    }
+    if (!tag[1] && (name === 'textarea' || name === 'title')) textElement = name
+    if (name !== 'template') continue
+    if (!tag[1]) {
+      if (depth++ === 0) visible += html.slice(start, tag.index) + ' '
+    } else if (depth && --depth === 0) {
+      start = tag.index + tag[0].length
+    }
+  }
+  return depth ? visible : visible + html.slice(start)
+}
+
 // In a tooltip diff, discarded spans can contain a complete old spell or only
 // part of a name. Strip them before flattening markup, including deleted links.
 function currentText(input) {
@@ -72,8 +97,7 @@ function currentText(input) {
 }
 
 function articleBody(html) {
-  const text = decodeXml(currentText(html
-    .replace(/<!--[^]*?-->|<(script|style)\b[^>]*>[^]*?<\/\1\s*>/gi, ''))
+  const text = decodeXml(html
     .replace(/<\/?(?:p|br|div|li|tr|h[1-6]|blockquote)\b[^>]*>|\[\/?(?:li|tr|h[1-6]|quote)\b[^\]\n]*\]/gi, '\n')
     .replace(/<[^>]*>|\[\/?[a-z][^\]\n]{0,300}\]/gi, ' '))
     .split(/\r?\n/).map(line => line.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/\s+/g, ' ').trim())
@@ -99,8 +123,8 @@ function scalarText(raw) {
 
 // Keep the exact URL for cross-feed matching, never derive a post from a headline or slug.
 function collectBlizzardLinks(raw, links) {
-  if (links.size >= 6 || !raw.includes('us.forums.blizzard.com')) return
-  const visible = currentText(raw.replace(/<!--[^]*?-->|<(script|style)\b[^>]*>[^]*?<\/\1\s*>/gi, ' '))
+  if (links.size >= 6) return
+  const visible = raw
     .replace(/<(?:[^<>"']|"[^"]*"|'[^']*')*>/g, tag => {
       if (/^<a\s/i.test(tag)) {
         for (const [, key, double, single, plain] of tag.matchAll(/\s([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)) {
@@ -139,10 +163,13 @@ function readFields(xml) {
       if (stack.length) continue
       if (RSS_FIELDS.has(name)) capture(name, scalarText(xml.slice(start, token.index)))
       if (name === 'description' || name === 'content:encoded') {
+        // Separate adjacent words and give both extractors the same visible content.
         const raw = scalarText(xml.slice(start, token.index))
-        collectBlizzardLinks(raw, sourceBlizzardLinks)
+        const html = raw.replace(/<!--[^]*?-->|<(script|style)\b[^>]*>[^]*?<\/\1\s*>/gi, ' ')
+        const visible = currentText(withoutTemplates(html))
+        collectBlizzardLinks(visible, sourceBlizzardLinks)
         const isSummary = name === 'description'
-        const text = isSummary ? articleContext(raw) : articleBody(raw)
+        const text = isSummary ? articleContext(visible) : articleBody(visible)
         if (text) (isSummary ? contexts : bodies).add(text)
       }
       continue
@@ -257,7 +284,7 @@ export function parseSource(xml, latestAllowed = Infinity, {
   return usable.sort((a, b) => a.date - b.date)
 }
 
-async function sourceItems(transport, now, options) {
+export async function sourceItems(transport, now, options) {
   const response = await transport(SOURCE, {
     redirect: 'manual',
     headers: { Accept: 'application/rss+xml, application/xml, text/xml' },
