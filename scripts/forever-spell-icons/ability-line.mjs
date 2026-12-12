@@ -4,12 +4,20 @@ import { quotedSpellName } from './quoted-spells.mjs'
 const emojiCode = /^<:wow_[0-9a-f]{24}:\d{17,20}>$/
 const classSlugs = new Map([...classLabels].map(([slug, name]) => [name, slug]))
 
+const specializations = new Map([
+  ['холи-паладин', 'paladin'], ['ретри-паладин', 'paladin'], ['прот-паладин', 'paladin'],
+  ['рестор-шаман', 'shaman'], ['рестор-друид', 'druid'], ['холи-жрец', 'priest'],
+  ['дц-жрец', 'priest'], ['шп-жрец', 'priest'], ['прот-воин', 'warrior'],
+  ['фури-воин', 'warrior'], ['армс-воин', 'warrior'],
+])
+const headingSlug = name => classSlugs.get(name) ?? specializations.get(name?.toLowerCase())
 export const isClassName = name => classSlugs.has(name)
+export const isClassHeading = name => Boolean(headingSlug(name))
 
 // Limit class badges to section labels, never an incidental word or a name in a sentence.
 function classLabel(line) {
-  const match = /^(\s*(?:[•-]\s+)?)(\*\*|)(\p{L}+)\2(?=$|[.:](?:\s|$)|\s+[·—]\s)/u.exec(line)
-  const slug = match && classSlugs.get(match[3])
+  const match = /^(\s*(?:[•-]\s+)?)(\*\*|)(\p{L}+(?:-\p{L}+)?)\2(?=$|[.:](?:\s|$)|\s+[·—]\s)/u.exec(line)
+  const slug = match && headingSlug(match[3])
   if (slug) return { texture: 'classicon_' + slug, start: match[1].length }
 }
 

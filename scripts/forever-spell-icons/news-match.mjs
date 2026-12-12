@@ -66,13 +66,27 @@ export function newsClasses(source) {
   return [...classSections(source).keys()]
 }
 
+// Passive talents missing from the active spellbook. The English and Russian
+// ForeverChanges talent trees agree on the node identity and texture.
+const talents = [
+  ['paladin', 'Infusion of Light', 'Прилив Света', 'ability_paladin_infusionoflight'],
+  ['paladin', 'Illumination', 'Свечение', 'spell_holy_greaterheal'],
+  ['priest', 'Soul Warding', 'Оберег души', 'spell_holy_pureofheart'],
+  ['shaman', 'Purification', 'Чистота', 'spell_frost_wizardmark'],
+  ['shaman', 'Tidal Focus', 'Приливная концентрация', 'spell_frost_manarecharge'],
+  ['warrior', 'Enrage', 'Исступление', 'spell_shadow_unholyfrenzy'],
+  ['warrior', 'Iron Will', 'Железная воля', 'spell_magic_magearmor'],
+].map(([classSlug, en, ru, texture]) => ({ classSlug, en, ru, texture }))
+
 export function identifiedNewsAbilities(source, spellbook) {
   const sections = classSections(source)
+  const catalog = spellbook.concat(talents.filter(talent => sections.has(talent.classSlug) &&
+    !spellbook.some(spell => spell.classSlug === talent.classSlug && (spell.en === talent.en || spell.ru === talent.ru))))
   const found = new Set()
   for (const [classSlug, lines] of sections) {
-    const candidates = spellbook.filter(spell => spell.classSlug === classSlug)
+    const candidates = catalog.filter(spell => spell.classSlug === classSlug)
     const matches = findNamedAbilities(lines.join('\n'), candidates, spell => plainName(spell.en))
     for (const spell of matches) found.add(spell)
   }
-  return spellbook.filter(spell => found.has(spell))
+  return catalog.filter(spell => found.has(spell))
 }

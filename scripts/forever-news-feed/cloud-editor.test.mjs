@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { translateWithReview } from './worker.mjs'
+import { inspectDraft } from './cloud-editor.mjs'
 
 const source = {
   title: 'The ferry returns',
@@ -40,4 +41,68 @@ test('a provider outage cannot be mistaken for a request to rewrite',async () =>
   const out=await translateWithReview({run:async()=>{calls++;throw Error('offline')}},source,async()=>true,true)
   assert.ok(out.error)
   assert.equal(calls,1)
+})
+
+const tuning = {
+  title: 'Class Tuning Coming Next Week',
+  body: 'Classes\nPaladin\nHoly Shock base healing increased by 100%.\n' +
+    'Priest\nPenance base healing increased by 100%.\nShaman\nRiptide cooldown reduced to 8 seconds (was 12).\n' +
+    'Warrior\nArms\nMortal Strike now deals 150% Weapon damage (was 100%).',
+  abilities: [
+    { classSlug: 'paladin', en: 'Holy Shock', name: 'Шок небес' },
+    { classSlug: 'priest', en: 'Penance', name: 'Исповедь' },
+    { classSlug: 'shaman', en: 'Riptide', name: 'Быстрина' },
+    { classSlug: 'warrior', en: 'Mortal Strike', name: 'Смертельный удар' },
+  ],
+}
+const digest = {
+  title: 'Паладин, жрец, шаман и воин получат усиления',
+  description: 'Правки запланированы на следующую неделю.',
+  highlights: ['Паладин. «Шок небес» лечит вдвое сильнее.', 'Жрец. Базовое исцеление «Исповеди» удвоят.',
+    'Рестор-шаман: время восстановления «Быстрины» сократят с 12 до 8 секунд.',
+    '«Смертельный удар» нанесёт 150% урона оружия.'],
+}
+const edit = text => ['EDIT', text.title, text.description, ...text.highlights.map(line => '- ' + line)].join('\n')
+async function reviewTuning(item, translation, response) {
+  let prompt
+  const choice = await inspectDraft({ run: async (_model, input) => {
+    prompt = JSON.parse(input.messages[1].content)
+    return { response }
+  } }, 'test', item, { translation })
+  return { choice, prompt }
+}
+
+test('the editor must restore an affected class even if the headline lists it', async () => {
+  const missing = { ...digest, highlights: digest.highlights.filter(line => !line.startsWith('Жрец.')) }
+  const { choice, prompt } = await reviewTuning(tuning, missing, 'OK')
+  assert.equal(prompt.canKeep, false)
+  assert.deepEqual(prompt.affectedClasses, ['Паладин', 'Жрец', 'Шаман', 'Воин'])
+  assert.equal(choice, undefined)
+  assert.deepEqual((await reviewTuning(tuning, digest, 'OK')).choice, { keep: true })
+  assert.equal((await reviewTuning(tuning, digest, edit(missing))).choice, undefined)
+  const repaired = (await reviewTuning(tuning, missing, edit(digest))).choice
+  assert.equal(repaired.response, edit(digest).slice(5))
+  assert.equal(repaired.covers(digest), true)
+  assert.equal(repaired.covers(missing), false)
+  assert.equal(repaired.covers(undefined), false)
+})
+
+test('no class completeness gate for generic stories, incidental names or unreliable sections', async () => {
+  for (const item of [
+    { ...tuning, title: 'How to speed up your raid' },
+    { ...tuning, title: 'Raid Changes - Hotfixes for Thursday' },
+    { ...tuning, body: 'Paladin: Holy Shock healing increased by 100%.\nPriest: Penance healing increased by 100%.' },
+    { ...tuning, body: 'Paladin\nHoly Shock healing increased by 100%.\nPriest\nWe tested Penance after the patch.' },
+    { ...tuning, abilities: [] },
+  ]) {
+    const { choice, prompt } = await reviewTuning(item, { title: digest.title, description: digest.description }, 'OK')
+    assert.equal(prompt.affectedClasses, undefined)
+    assert.deepEqual(choice, { keep: true })
+  }
+})
+
+test('a short multi-class bulletin can recover missing bullets in an edit', async () => {
+  const { choice } = await reviewTuning({ ...tuning, title: 'Paladin and Warrior Buffs' },
+    { title: digest.title, description: digest.description }, edit(digest))
+  assert.equal(choice.response, edit(digest).slice(5))
 })

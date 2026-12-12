@@ -466,7 +466,10 @@ async function draftArticle(ai, { title, context, body, abilities }, review = fa
       if (/ледян\p{L}+ преград|ice barrier/iu.test(facts[i].text)) facts.splice(i, 1)
     }
   }
-  const names = [...terms.map(([, name]) => name), ...recipeTerms(source), ...(abilities ?? []).filter(a => a.en && a.name && source.includes(a.en)).slice(0, 20).map(a => a.en + " = «" + a.name + "»")].filter(Boolean).join('; ')
+  const plainSource = source.replace(/[’‘]/g, "'")
+  const spells = (abilities ?? []).filter(a => a.en && a.name && plainSource.includes(a.en.replace(/[’‘]/g, "'")))
+    .slice(0, 32).map(a => a.en + " = «" + a.name + "»")
+  const names = [...terms.map(([, name]) => name), ...recipeTerms(source), ...spells].filter(Boolean).join('; ')
   const sourcePercentages = new Set(percentages(source))
   const supported = (line, reference = source) =>
     supportedProse(line, reference) && !(liveShields && /максимальн|последн|старш|высш/iu.test(line)) && !(weekly && outsideForever.test(line)) &&
@@ -496,7 +499,7 @@ async function draftArticle(ai, { title, context, body, abilities }, review = fa
             'For new content give the date and time zone, location, group size, entry requirements and rewards if stated. ' +
             'For late-breaking tuning, put announced deployment dates in the lead and say which changes are planned versus already live. ' +
             'If the source does not assign individual changes to a rollout date, do not infer that mapping. ' +
-            'For class tuning, group bullets by class or spec and preserve key old and new numbers next to each ability and its conditions. ' +
+            'For class tuning, cover each affected class in the body even when omitted from the title. Start bullets with the class in Russian and a dot. Keep exact spell labels in «» in nominative case. Distinguish by from to. Preserve key old and new numbers and conditions. ' +
             'Use one topic per bullet. Keep the affected class, spell, and target attached to their own change. ' +
             'When comparing specs, preserve which specs lead, which lag, and whose opinion is being quoted. ' +
             'Never guess a localized proper name; preserve the exact English name if unsure. ' +
@@ -613,7 +616,8 @@ export async function translateWithReview(ai, item, reserve, cloudEditor = false
       if (choice?.response) {
         // Re-run the numerical and language checks locally. This adapter cannot call AI.
         const checked = await draftArticle({ run: async () => choice }, item)
-        if (!checked.needsReview && (!item.body || checked.translation?.description)) return checked
+        if (!checked.needsReview && (!item.body || checked.translation?.description) &&
+            (!choice.covers || choice.covers(checked.translation))) return checked
       }
       return { error: new TranslationQualityError('Editor requested review') }
     } catch {
@@ -837,8 +841,10 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
         eligibleForDiscord?.(item) && !hasExistingSlot(item) && state.discordPrepared.length >= MAX_DISCORD_PREPARED) continue
     const hash = eligibleForDiscord?.(item) ? corrections.get(item.id) ?? await sourceHash(item) : undefined
     let abilities = []
+    let catalogIncomplete = false
     if (hash && getAbilities) {
-      try { abilities = await getAbilities(item) } catch {
+      try { abilities = await getAbilities(item, () => { catalogIncomplete = true }) } catch {
+        catalogIncomplete = true
         console.warn('Ability lookup unavailable for Wowhead news', { id: item.id })
       }
     }
@@ -856,7 +862,7 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
       const published = { id: item.id, date: item.date, link: RUSSIAN_NEWS + '/' + item.id,
         ...(status && { status }), ...(hint && { patchHint: hint }),
         ...(item.sourceBlizzardLinks?.length && { sourceBlizzardLinks: item.sourceBlizzardLinks }),
-        ...translation, ...(item.image && { image: item.image }), ...(hash && { sourceHash: hash }), ...(abilities.length && { abilities }) }
+        ...(catalogIncomplete && { catalogIncomplete }), ...translation, ...(item.image && { image: item.image }), ...(hash && { sourceHash: hash }), ...(abilities.length && { abilities }) }
       state.queue = state.queue.filter(entry => entry.id !== item.id)
       state.published = [published, ...state.published.filter(entry => entry.id !== item.id)].slice(0, MAX_ITEMS)
       if (hash) {
@@ -937,10 +943,12 @@ export function renderFeed(entries, url, now = Date.now()) {
 
 function newsAbilityLookup(storage, bot, transport, now) {
   const lookup = spellbookLookup(storage, transport, now)
-  return async article => {
+  return async (article, incomplete) => {
     if (!article.body || article.date < bot.from) return []
     const classes = newsClasses(article.body)
-    const catalog = (await Promise.all(classes.map(lookup))).flat()
+    const books = await Promise.all(classes.map(lookup))
+    if (books.some(book => !book.length)) incomplete?.()
+    const catalog = books.flat()
     return identifiedNewsAbilities(article.body, catalog).map(({ ru, en, texture, classSlug }) => ({ name: ru, en, texture, classSlug }))
   }
 }

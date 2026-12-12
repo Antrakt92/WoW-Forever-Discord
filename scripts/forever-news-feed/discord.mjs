@@ -85,6 +85,18 @@ export function withNewsEmojis(card, abilities, emojis) {
   return { ...card, embeds: [{ ...embed, description }] }
 }
 
+// An idle retry may add the missing application emojis only if every other
+// part of the confirmed card (including any related patch link) is unchanged.
+function withoutIcons(embed) {
+  return newsFingerprint({ ...embed,
+    description: embed.description?.replace(/<:wow_[0-9a-f]{24}:\d{17,20}>\u00a0/g, '') })
+}
+
+async function missingIcons(embed, now, link, retry) {
+  return { textHash: await withoutIcons(embed), ...(link && { link }),
+    after: retry?.after ?? now + FIVE_MINUTES, attempts: retry?.attempts ?? 0 }
+}
+
 async function discord(fetcher, url, method, data, auth) {
   try {
     return await fetcher(url, {
@@ -194,7 +206,7 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
   const space = Math.max(0, 120 - Object.keys(state.queue).length)
   for (const article of additions.slice(0, space)) {
     state.queue[article.id] = { date: article.date, card: newsCard(article),
-      links: article.sourceBlizzardLinks ?? [],
+      links: article.sourceBlizzardLinks ?? [], ...(article.catalogIncomplete && { catalogIncomplete: true }),
       ...(article.patchHint && { hint: article.patchHint }),
       ...(article.abilities?.length && { abilities: article.abilities }),
       ...(article.sourceHash && { sourceHash: article.sourceHash }) }
@@ -210,6 +222,7 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
     if (revision) {
       queued.links = article.sourceBlizzardLinks ?? []
       queued.hint = article.patchHint
+      queued.catalogIncomplete = article.catalogIncomplete
       queued.sourceHash = article.sourceHash
       queued.date = article.date
       repaired = true
@@ -367,7 +380,8 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
       continue
     }
     attempts++
-    const emojis = sender ? await resolveEmojis(env.NEWS_PUBLISHER ?? env.SPELL_EMOJIS, newsTextures(item.card, item.abilities)) : undefined
+    const textures = sender && newsTextures(item.card, item.abilities)
+    const emojis = sender ? await resolveEmojis(env.NEWS_PUBLISHER ?? env.SPELL_EMOJIS, textures) : undefined
     const card = withNewsEmojis(structuredClone(item.card), item.abilities, emojis)
     const linked = await appendRelatedPatch(env, item.links, card, item.hint)
     item.sending = true
@@ -383,6 +397,9 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
     const linkMatches = data?.embeds === undefined || data?.embeds?.[0]?.url === card.embeds[0].url
     if (response?.ok && linkMatches && confirmed(data, activeId, channel, sender)) {
       state.receipts[id] = { messageId: data.id, at: currentTime(), senderId: activeId,
+        ...(sender && item.sourceHash && (item.catalogIncomplete || emojis.size < textures.length) &&
+          { iconRetry: await missingIcons(card.embeds[0], currentTime(), linked),
+            ...(!linked && (item.links?.length || item.hint) && env.GUILD_CATALOG === 'true' && { linkIcons: [...emojis] }) }),
         ...(!linked && item.sourceHash && (item.links?.length || item.hint) && env.GUILD_CATALOG === 'true' &&
           { linkCheck: currentTime() + 15 * 60_000 }),
         ...(item.sourceHash && { sourceHash: item.sourceHash, cardHash: await newsFingerprint(card.embeds[0]) }) }
@@ -444,12 +461,16 @@ export async function syncNewsIndex(env, storage, published, blocked = false) {
 export async function appendRelatedPatch(env, links, card, hint) {
   if (!links?.length && !hint) return
   const { url } = await catalog(env, 'links', { links: links ?? [], ...(hint && { hint }) }) ?? {}
+  return addPatchLink(card, url)
+}
+
+function addPatchLink(card, url) {
   if (!/^https:\/\/discord\.com\/channels\/\d{17,20}\/\d{17,20}\/\d{17,20}$/.test(url ?? '')) return
   const embed = card.embeds[0]
   const description = [(embed.description ?? ''), '[Подробнее в «Патчи и баланс»](' + url + ')'].filter(Boolean).join('\n\n')
   if (description.length > MAX_DESCRIPTION) return
   embed.description = description
-  return true
+  return url
 }
 
 function editSender(env, delivery, owner, now) {
@@ -470,7 +491,7 @@ const references = article => JSON.stringify([article.sourceBlizzardLinks ?? [],
 // Only receipt-backed articles can be edited. Older receipts require an explicit verified
 // baseline from an editorial repair. Choosing a sender by date would break fallback posts.
 export async function reviseNewsCard(storage, env, state, article, updated,
-  { now = Date.now(), fetcher = fetch, previousCard, senderId, linkOnly = false } = {}) {
+  { now = Date.now(), fetcher = fetch, previousCard, senderId, linkOnly = false, iconsOnly = false, proof } = {}) {
   const delivery = await storage.get('discord-news')
   const channel = env.DISCORD_CHANNEL_ID
   const receipt = delivery?.receipts?.[article.id]
@@ -491,19 +512,35 @@ export async function reviseNewsCard(storage, env, state, article, updated,
       pending.previousHash !== previousHash || pending.senderId && pending.senderId !== owner)) return false
   let embed
   let pendingHash
+  let iconRetry
+  let linkIcons
   if (pending && pending.sourceHash === updated.sourceHash && references(pending.article) === references(updated)) {
     embed = pending.embed
     updated = pending.article
     pendingHash = pending.pendingHash
+    iconRetry = pending.iconRetry
+    linkIcons = pending.linkIcons
   } else {
     const base = newsCard(updated)
-    const icons = bot && await resolveEmojis(env.NEWS_PUBLISHER ?? env.SPELL_EMOJIS, newsTextures(base, updated.abilities))
+    const textures = bot && newsTextures(base, updated.abilities)
+    // Never spend the emoji retry budget on a link-only check. Rebuild the
+    // original partial set, even if Discord has gained new icons since then.
+    const icons = linkOnly && receipt.linkIcons ? new Map(receipt.linkIcons) :
+      bot && await resolveEmojis(env.NEWS_PUBLISHER ?? env.SPELL_EMOJIS, textures)
+    if (iconsOnly && (!bot || !textures.length || icons.size !== textures.length)) return false
     const card = withNewsEmojis(base, updated.abilities, icons)
     // Late links may append to the exact original only. Never lose icons or change wording.
     if (linkOnly && await newsFingerprint(card.embeds[0]) !== previousHash) return false
-    const linked = await appendRelatedPatch(env, updated.sourceBlizzardLinks, card, updated.patchHint)
+    const linked = iconsOnly ? addPatchLink(card, proof?.link) :
+      await appendRelatedPatch(env, updated.sourceBlizzardLinks, card, updated.patchHint)
     if (linkOnly && !linked && !pending) return false
     embed = card.embeds[0]
+    if (iconsOnly && (await withoutIcons(embed) !== proof?.textHash ||
+        ![...icons.values()].every(code => embed.description?.includes(code)))) return false
+    if (bot && (updated.catalogIncomplete || icons.size < textures.length) && (!linkOnly || receipt.iconRetry)) {
+      iconRetry = await missingIcons(embed, now, linked, linkOnly ? receipt.iconRetry : undefined)
+      if (!linked && (updated.patchHint || updated.sourceBlizzardLinks?.length) && env.GUILD_CATALOG === 'true') linkIcons = [...icons]
+    }
     // Discord may already have applied this exact candidate before the response was lost.
     // A changed source can supersede it without accepting any other edit as a baseline.
     if (pending?.senderId === owner && pending.embed?.url === embed.url && pending.sourceHash === pending.article.sourceHash)
@@ -514,7 +551,8 @@ export async function reviseNewsCard(storage, env, state, article, updated,
   // Persist the precise candidate before the network call. An uncertain reply can be verified
   // without another translation, even if the model would have produced different wording.
   delivery.newsEdit = { id: article.id, messageId, senderId: owner, previousHash, pendingHash, sourceHash: updated.sourceHash,
-    article: updated, embed, until: now + 48 * ONE_HOUR }
+    article: updated, embed, ...(iconsOnly && { iconsOnly }), ...(iconRetry && { iconRetry }),
+    ...(linkIcons && { linkIcons }), until: now + 48 * ONE_HOUR }
   receipt.editRetry = now + FIVE_MINUTES
   await storage.put('discord-news', delivery)
   const response = bot && env.NEWS_PUBLISHER
@@ -535,6 +573,10 @@ export async function reviseNewsCard(storage, env, state, article, updated,
   delete delivery.newsEdit
   delete receipt.editRetry
   delete receipt.linkCheck
+  if (iconRetry) receipt.iconRetry = iconRetry
+  else delete receipt.iconRetry
+  if (linkIcons) receipt.linkIcons = linkIcons
+  else delete receipt.linkIcons
   if ((updated.patchHint || updated.sourceBlizzardLinks?.length) && env.GUILD_CATALOG === 'true' &&
       !embed.description?.includes('](https://discord.com/channels/')) receipt.linkCheck = now + 15 * 60_000
   Object.assign(receipt, { senderId: owner, sourceHash: updated.sourceHash, cardHash: hash })
@@ -579,6 +621,27 @@ export async function refreshPublishedNews(storage, env, state, sourceById,
         !editSender(env, delivery, receipt.senderId, now)) continue
     const hash = await sourceHash(item)
     if (hash === article.sourceHash) {
+      const retry = receipt.iconRetry
+      if (delivery.newsEdit?.iconsOnly || retry && !delivery.newsEdit && now >= retry.after) {
+        if (!delivery.newsEdit) {
+          retry.attempts++
+          retry.after = now + retry.attempts * ONE_HOUR
+          if (retry.attempts >= 3) delete receipt.iconRetry
+          await storage.put('discord-news', delivery)
+        }
+        let updated = delivery.newsEdit?.article ?? article
+        if (!delivery.newsEdit && article.catalogIncomplete) {
+          if (!getAbilities) return
+          let incomplete = false
+          let abilities
+          try { abilities = await getAbilities(item, () => { incomplete = true }) } catch { return }
+          if (incomplete || article.abilities?.some(old => !abilities.some(a =>
+            a.name === old.name && a.classSlug === old.classSlug && a.texture === old.texture))) return
+          updated = { ...article, abilities, patchHint: patchHint(item, abilities) }
+          delete updated.catalogIncomplete
+        }
+        return reviseNewsCard(storage, env, state, article, updated, { now, fetcher, iconsOnly: true, proof: retry })
+      }
       if (env.GUILD_CATALOG === 'true' && receipt.linkCheck &&
           (delivery.newsEdit?.sourceHash === hash || !delivery.newsEdit && now >= receipt.linkCheck)) {
         receipt.linkCheck = now + ONE_HOUR
@@ -596,8 +659,9 @@ export async function refreshPublishedNews(storage, env, state, sourceById,
     let updated = candidate && { ...candidate, patchHint: patchHint(item, candidate.abilities), sourceBlizzardLinks: item.sourceBlizzardLinks }
     if (!updated) {
       let abilities = []
+      let catalogIncomplete = false
       if (getAbilities) {
-        try { abilities = await getAbilities(item) } catch {
+        try { abilities = await getAbilities(item, () => { catalogIncomplete = true }) } catch {
           receipt.editRetry = now + ONE_HOUR
           await storage.put('discord-news', delivery)
           return
@@ -611,7 +675,7 @@ export async function refreshPublishedNews(storage, env, state, sourceById,
         return
       }
       updated = { id: item.id, date: item.date, link: article.link, ...reviewed.translation, sourceHash: hash,
-        status: newsStatus(item), abilities, patchHint: patchHint(item, abilities), sourceBlizzardLinks: item.sourceBlizzardLinks,
+        status: newsStatus(item), abilities, ...(catalogIncomplete && { catalogIncomplete }), patchHint: patchHint(item, abilities), sourceBlizzardLinks: item.sourceBlizzardLinks,
         image: item.image ?? article.image }
     }
     return reviseNewsCard(storage, env, state, article, updated, { now, fetcher })

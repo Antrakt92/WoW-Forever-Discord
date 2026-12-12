@@ -39,3 +39,26 @@ test('questions, speculation, partial deployment and test realms cannot confirm 
     'Если изменения уже вступили в силу, проверьте таланты.', 'Все изменения уже действуют на тестовых серверах.',
   ]) assert.match(patchStatus({ title }, {}), /^⚪/, title)
 })
+
+test('upcoming class tuning stays announced until Blizzard confirms rollout', () => {
+  const title = 'Holy Paladin, Restoration Shaman and Warrior Buffs Coming Next Week - Upcoming Class Tuning'
+  const context = 'Blizzard has announced some large Holy Paladin and Restoration Shaman buffs coming next week, alongside some warrior buffs.'
+  const schedule = 'With scheduled weekly maintenance next week, we’ll make the following changes.'
+  const promise = 'We’ll confirm in the hotfixes update post once the changes are live.'
+  const body = [context, schedule, promise, schedule, promise].join('\n')
+  assert.equal(newsStatus({ title, context, body }), '🔵 Анонсировано')
+  assert.equal(newsStatus({ title, body: schedule + " We'll confirm in the hotfixes update post once the changes are live." }), '🔵 Анонсировано')
+  assert.match(newsStatus({ title: 'Class changes', body: promise }), /^⚪/)
+  assert.match(newsStatus({ title: 'Class changes are live', body: promise }), /^⚪/)
+  assert.match(newsStatus({ title: title + '?', body }), /^⚪/)
+  assert.match(newsStatus({ title: 'Rumored ' + title, body }), /^⚪/)
+  assert.match(newsStatus({ title, body: schedule.replace('changes.', 'changes?') }), /^⚪/)
+  assert.match(newsStatus({ title, body: schedule.replace('we’ll', 'we might') }), /^⚪/)
+  for (const extra of ['Changes are now live.', 'Some changes are live.', 'Other buffs went live yesterday.',
+    'These changes may be delayed.', 'More changes are coming tomorrow.', 'Another change requires a realm restart.',
+    'A second set of changes will go live today.', 'The warrior adjustments were deployed yesterday.']) {
+    assert.match(newsStatus({ title, body: body + '\n' + extra }), /^⚪/, extra)
+  }
+  assert.match(newsStatus({ title, body: body + '\nThe changes will separately go live on Friday.' }), /^🟡/)
+  assert.match(patchStatus({ title }, {}), /^⚪/)
+})

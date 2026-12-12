@@ -1,8 +1,8 @@
 import { classLabels } from '../forever-interactions/commands.mjs'
-import { isClassName } from '../forever-spell-icons/ability-line.mjs'
+import { isClassName, isClassHeading } from '../forever-spell-icons/ability-line.mjs'
 import { comparisonLine } from '../forever-patch-feed/comparisons.mjs'
 
-const classPoint = /^(\p{L}+)[.:] (.+)$/u
+const classPoint = /^(\p{L}+(?:-\p{L}+)?)[.:] (.+)$/u
 const quantity = /(?<![\p{L}\d.,+−–—/-])[+−-]?\d+(?:[.,]\d+)?(?:[–-]\d+(?:[.,]\d+)?)?(?:%| (?:минут(?:а|ы)?|час(?:а|ов)?|игрок(?:а|ов)?))(?![\p{L}\d])/gu
 const literal = text => text.replace(/[\\*_~|]/g, '\\$&')
 
@@ -30,7 +30,7 @@ function readablePoints(description, highlights) {
     if (isClassName(bare) || classLabels.has(bare.toLowerCase()) || /^(Подземелья|Задания|Квесты|Классы|Предметы|Профессии)$/u.test(bare)) continue
     const label = classPoint.exec(raw)
     const role = classLabels.get(label?.[1].toLowerCase()) ?? label?.[1]
-    const point = role && isClassName(role) ? role + '. ' + label[2] : raw
+    const point = role && isClassHeading(role) ? role + '. ' + label[2] : raw
     const id = key(point)
     if (!id || seen.has(id)) continue
     seen.add(id)
@@ -39,8 +39,22 @@ function readablePoints(description, highlights) {
   return points
 }
 
-export function newsLines({ status, description, highlights }, legacy) {
+// Correct only known variants of spells already identified in the English class section.
+// Leave unrelated nouns and longer quoted names alone.
+function spellLabels(text, abilities) {
+  if (!abilities?.length) return text
+  const known = (slug, name) => abilities.some(a => a.classSlug === slug && a.name === name)
+  return text.replace(/«[^«»\n]*»|(?<![\p{L}\p{N}_])(?:(?:[Уу]дар )?(?:Смертельный|Пробивающий) Удар|(?:перезарядки|восстановления) Быстрины)(?![\p{L}\p{N}_])/gu, raw => {
+    if (raw.startsWith('«')) return raw
+    if (raw.endsWith('Быстрины')) return known('shaman', 'Быстрина') ? raw.replace('Быстрины', '«Быстрины»') : raw
+    const name = raw.replace(/^[Уу]дар /u, '').replace(/ Удар$/u, ' удар')
+    return known('warrior', name) ? '«' + name + '»' : raw
+  })
+}
+
+export function newsLines({ status, description, highlights, abilities }, legacy) {
   const format = text => {
+    if (!legacy) text = spellLabels(text, abilities)
     const rendered = status ? comparisonLine(text, literal, 'news') : literal(text)
     // The comparison renderer already owns its Markdown and percent deltas.
     if (legacy || rendered.includes('**')) return rendered
@@ -53,7 +67,7 @@ export function newsLines({ status, description, highlights }, legacy) {
   let previous
   for (const point of points) {
     const label = !legacy && classPoint.exec(point)
-    const role = label && isClassName(label[1]) && label
+    const role = label && isClassHeading(label[1]) && label
     const ingredients = !legacy && !role && recipe(point)
     const current = role?.[1] || (ingredients ? 'recipe' : undefined)
     if ((current !== previous || ingredients) && lines.at(-1)) lines.push('')

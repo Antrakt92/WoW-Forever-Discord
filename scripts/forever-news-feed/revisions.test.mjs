@@ -293,3 +293,116 @@ test('invalid translation cannot replace a delivered card and retries are bounde
   assert.equal(log.reads.length, 0)
   assert.equal(state.published[0].title, article.title)
 })
+
+const testIcon = '<:wow_aaaaaaaaaaaaaaaaaaaaaaaa:123456789012345677>'
+const classIcon = '<:wow_bbbbbbbbbbbbbbbbbbbbbbbb:123456789012345678>'
+const riptide = { classSlug: 'shaman', name: 'Быстрина', en: 'Riptide', texture: 'spell_nature_riptide' }
+async function partialIcons(extra, catalog) {
+  const f = await fixture(true, { ...article, description: 'Шаман. «Быстрина» лечит больше.', abilities: [riptide], ...extra }, catalog)
+  const publisher = f.config.NEWS_PUBLISHER
+  let lookups = 0
+  f.config.NEWS_PUBLISHER = { fetch: (url, opts) => {
+    if (url !== 'https://spell-emoji.internal/resolve') return publisher.fetch(url, opts)
+    lookups++
+    const codes = { classicon_shaman: classIcon, spell_nature_riptide: testIcon }
+    return Response.json(JSON.parse(opts.body).filter(t => codes[t] && (t !== riptide.texture || f.log.ready)).map(t => [t, codes[t]]))
+  } }
+  const check = (stamp, options = {}) => f.run({ now: stamp, sourceHash: () => article.sourceHash, ...options })
+  return { ...f, check, lookups: () => lookups }
+}
+
+test('a later emoji batch restores a confirmed post in place, without partial writes or a second model call', async () => {
+  const { log, check, lookups } = await partialIcons()
+  assert.equal(log.message.embeds[0].description.includes(testIcon), false)
+  await check(now + 1)
+  assert.equal(lookups(), 0)
+  await check(late)
+  assert.equal(lookups(), 1)
+  assert.equal(log.writes.length, 1)
+  log.ready = true
+  log.respond = () => { throw Error('reply lost') }
+  await check(late + 3600000)
+  await check(late + 3900000)
+  await check(late + 7200000)
+  assert.deepEqual(log.writes.map(w => w.method), ['POST', 'PATCH'])
+  assert.equal(log.writes[1].url.endsWith(messageId), true)
+  assert.ok(log.message.embeds[0].description.includes(testIcon))
+  assert.ok(log.message.embeds[0].description.includes(classIcon))
+  assert.equal(log.ai, 0)
+  assert.equal(log.reads.length, 2)
+  assert.equal(lookups(), 2)
+})
+
+test('icon-only recovery cannot overwrite changed text or retry unavailable images forever', async () => {
+  const { log, check, lookups } = await partialIcons()
+  for (let n = 1; n <= 6; n++) await check(now + n * 3600000)
+  assert.equal(lookups(), 3)
+  assert.equal(log.writes.length, 1)
+  const other = await partialIcons()
+  other.log.ready = true
+  other.state.published[0].description = 'Шаман. «Быстрина» теперь наносит урон.'
+  await other.check(late)
+  assert.equal(other.log.writes.length, 1)
+})
+
+test('the last emoji retry can still succeed and reconcile a dropped reply', async () => {
+  const { log, check } = await partialIcons()
+  await check(late)
+  await check(late + 3600000)
+  log.ready = true
+  log.respond = () => { throw Error('reply lost') }
+  await check(late + 3 * 3600000)
+  await check(late + 3 * 3600000 + 300000)
+  assert.equal(log.reads.length, 2)
+  assert.deepEqual(log.writes.map(w => w.method), ['POST', 'PATCH'])
+  assert.ok(log.message.embeds[0].description.includes(testIcon))
+})
+
+test('a late link and missing icons can both recover, regardless of which is ready first', async () => {
+  for (const first of ['icons', 'link', 'both', 'linked']) {
+    let linked = first === 'linked'
+    const { log, check, source, lookups } = await partialIcons({ patchHint: hotfix }, () => linked ? { url: detail } : {})
+    Object.assign(source, hotfix)
+    linked = first === 'link' || first === 'both'
+    log.ready = first !== 'link'
+    await check(late)
+    await check(late + 300000)
+    if (first === 'link') {
+      assert.equal(lookups(), 1)
+      assert.ok(log.message.embeds[0].description.includes(detail))
+    }
+    linked = first === 'icons' || first === 'both'
+    log.ready = true
+    await check(late + 3600000)
+    await check(late + 7200000)
+    assert.ok(log.message.embeds[0].description.includes(testIcon), first)
+    assert.equal(log.message.embeds[0].description.split(detail).length, 2, first)
+    assert.equal(log.ai, 0)
+    assert.equal(log.writes.filter(w => w.method === 'POST').length, 1)
+  }
+})
+
+test('a delayed link never restarts the retry budget for unavailable icons', async () => {
+  let linked = false
+  const { log, check, source, lookups } = await partialIcons({ patchHint: hotfix }, () => linked ? { url: detail } : {})
+  Object.assign(source, hotfix)
+  await check(now + 300000)
+  linked = true
+  await check(late)
+  for (let i = 1; i < 10; i++) await check(now + i * 3600000)
+  assert.equal(lookups(), 3)
+  assert.equal(log.message.embeds[0].description.split(detail).length, 2)
+})
+
+test('an offline spellbook can recover on a later check without changing the saved copy', async () => {
+  const { log, check, state } = await partialIcons({ abilities: [], catalogIncomplete: true })
+  log.ready = true
+  const getAbilities = async (_, incomplete) => { incomplete(); return [] }
+  await check(late, { getAbilities })
+  assert.equal(log.writes.length, 1)
+  await check(late + 3600000, { getAbilities: async () => [riptide] })
+  assert.ok(log.message.embeds[0].description.includes(testIcon))
+  assert.equal(log.writes.length, 2)
+  assert.equal(state.published[0].catalogIncomplete, undefined)
+  assert.equal(log.ai, 0)
+})
