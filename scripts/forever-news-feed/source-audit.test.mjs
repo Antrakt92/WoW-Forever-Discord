@@ -735,3 +735,21 @@ test('repeated translation artifacts are filtered and request one clean rewrite'
   assert.equal(calls,2)
   assert.deepEqual((await storage.get('news')).published[0].highlights,['Содержимое ящиков за Undermine Real улучшили.'])
 })
+
+test('independent verified changes survive a missing icon and inflected spelling', async () => {
+  const body = 'Hunter\nLone Wolf now increases damage done while the Hunter has no pet by 15% (was 20%).\n' +
+    'Priest\nImproved Mind Flay now increases Mind Flay damage per subsequent tick by 18/25% (was 10/20%).'
+  const ai = { run: async () => ({ response: 'Изменения двух классов\nОбновили таланты жрецов и охотников.' }) }
+  const abilities = [{ en: 'Mind Flay', name: 'Пытка разума', classSlug: 'priest' }]
+  const result = await translateArticle(ai, { title: 'Class updates', body, abilities })
+  assert.match(result.highlights.join(' '), /Одинокий волк.+20% → 15%/)
+  assert.match(result.highlights.join(' '), /Улучшенная пытка разума.+18\/25%/)
+})
+
+test('keeps a connected clause in the same bullet when a balance fact is elsewhere', async () => {
+  const line = 'С торговцем нельзя вступить в бой; у него есть задание для игроков.'
+  const body = 'Frost Breath damage reduced by 10%.\nA vendor now offers a quest and cannot be attacked.'
+  const ai = { run: async () => ({ response: 'Правки в подземелье\nИзменили торговца у входа.\n- ' + line }) }
+  const result = await translateArticle(ai, { title: 'Raid adjustments', body })
+  assert.ok(result.highlights.includes(line))
+})

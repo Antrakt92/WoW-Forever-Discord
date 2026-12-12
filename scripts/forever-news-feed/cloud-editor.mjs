@@ -49,6 +49,7 @@ export async function inspectDraft(ai, model, item, draft) {
   const canKeep = candidate && !draft.needsReview && covers(candidate) &&
     ![candidate.title, candidate.description, ...(candidate.highlights ?? [])].some(line => line && strayMarker(line))
   const result = await ai.run(model, {
+    review: true,
     messages: [
       { role: 'system', content:
         'Ты выпускающий редактор и проверяешь факты WoW Forever. На входе английский текст и русский дайджест в JSON. ' +

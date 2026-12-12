@@ -386,7 +386,7 @@ function verifiedFacts(title, body = '') {
       Number(nightItem[3] ?? 0) <= 59 && Number(nightItem[5] ?? 0) <= 59) {
     const [, item, pm, startMinutes = '00', am, endMinutes = '00'] = nightItem
     const end = String(Number(am) % 12).padStart(2, '0')
-    facts.push({ topic: /ноч|дн[её]м|врем\p{L}* сут|pm server|am server/iu,
+    facts.push({ topic: /ноч|дн[её]м|врем\p{L}* сут|pm server|am server|\d{1,2}:\d{2}.{1,16}\d{1,2}:\d{2} по времени сервера/iu,
       text: `У ${item} бонус к заклинаниям ночью удваивается. По данным Wowhead, предположительно с ${Number(pm) % 12 + 12}:${startMinutes} до ${end}:${endMinutes} по времени сервера.` })
   }
   for (const match of body.matchAll(/^([A-Z][A-Za-z'’-]+(?: [A-Z][A-Za-z'’-]+){0,7}) initial hit damage reduced by (\d+(?:\.\d+)?)%\. Damage over time remains unchanged\.$/gm)) {
@@ -456,8 +456,11 @@ async function draftArticle(ai, { title, context, body, abilities }, review = fa
   if (body && abilities?.length && !weekly) {
     for (const text of skillChanges(body, abilities)) {
       const named = abilities.filter(a => text.includes('«' + a.name + '»'))
-      if (!named.length) continue
-      facts.push({ text, topic: { test: line => named.some(a =>
+      // Evidence comes from the exact patch line. A missing icon must not erase the change.
+      const aliases = text.includes('«Одинокий волк»') ? /одинок\p{L}* волк|lone wolf/iu :
+        text.includes('«Улучшенная пытка разума»') ? /пытк\p{L}* разума|mind flay/iu : undefined
+      if (!named.length && !aliases) continue
+      facts.push({ text, topic: { test: line => aliases?.test(line) || named.some(a =>
         line.includes(a.name) || a.en && line.includes(a.en)) } })
     }
   }
@@ -561,11 +564,17 @@ async function draftArticle(ai, { title, context, body, abilities }, review = fa
     const bullets = /^[-•]\s+/
     const lead = lines[0]
     const supportedDetail = (line, limit) => safeTranslation(line, limit) && supported(line) &&
+      !(rollout && /в два этапа|в две волны|часть .{0,70}часть /iu.test(line)) &&
       !/^(?:Друид|Охотник|Маг|Паладин|Жрец|Разбойник|Шаман|Чернокнижник|Воин)[.:]?$/iu.test(line) &&
       !facts.some(fact => fact.topic.test(line))
     const rawPoints = lines.filter(line => bullets.test(line)).map(line => line.replace(bullets, '').trim())
-    const points = rawPoints.flatMap(line => balance.known ? line.split(/;\s+/u) : [line])
-      .filter(line => supportedDetail(line, 600) && line !== headline)
+    const points = rawPoints.flatMap(line => {
+      if (line === headline) return []
+      if (supportedDetail(line, 600)) return [line]
+      if (!balance.known || !line.includes(';') || balance.supports(line)) return []
+      return line.split(/;\s+/u).filter(part => part !== headline && supportedDetail(part, 600) &&
+        !/^(?:у (?:него|неё|них)|это|они|она|он|при этом|а|но)(?=\P{L}|$)/iu.test(part))
+    })
     const balanceRejected = [lead, ...rawPoints].some(line => line && !balance.supports(line))
     const primary = facts.find(fact => fact.headline)?.text ??
       (raidNerfs ? 'В обоих рейдах многим противникам снизили урон и запас здоровья.' : undefined)

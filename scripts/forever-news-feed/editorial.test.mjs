@@ -64,3 +64,12 @@ test('matches clock conversions, implicit comparison units and common localized 
   ]) assert.equal(supportedProse(prose, source), true, prose)
   assert.ok(!supportedProse('Действует 30 минут вместо 20.', 'Lasts 30 minutes for 20 players.'))
 })
+
+test('rejects unsupported conclusions and numbers that lost their ability name', () => {
+  const text = 'Отставание рестор-шаманов в подкасте не обсуждали.'
+  assert.equal(supportedProse(text, 'What about Restoration Shamans?'), false)
+  assert.equal(supportedProse(text, 'They did not discuss Restoration Shamans.'), true)
+  assert.equal(supportedProse('Одна из способностей наносит 25 урона.', 'Now deals 25 damage.'), false)
+  assert.equal(cleanProse('Для игроков 48–53-го уровней.'), 'Для игроков 48–53 уровней.')
+  assert.equal(cleanProse('Для игрока 53-го уровня.'), 'Для игрока 53-го уровня.')
+})

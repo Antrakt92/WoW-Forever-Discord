@@ -35,7 +35,7 @@ test('Sol writes and verifies a story once through the news cycle', async () => 
     }
     assert.equal(url, 'https://api.openai.com/v1/responses')
     assert.equal(opts.headers.authorization, 'Bearer test-only')
-    assert.equal(opts.redirect, 'error')
+    assert.equal(opts.redirect, 'manual')
     const body = JSON.parse(opts.body)
     assert.equal(body.model, 'gpt-6.2-sol')
     assert.equal(body.store, false)
@@ -43,10 +43,12 @@ test('Sol writes and verifies a story once through the news cycle', async () => 
     if (calls++) {
       assert.equal(data.body, source)
       assert.equal(data.draft.title, title)
-      return Response.json(reply('OK'))
+      assert.equal(body.text.format.name, 'review_news')
+      return Response.json(reply(JSON.stringify({ verdict: 'OK', headline: '', lead: '', bullets: [] })))
     }
     assert.equal(data.article, source)
-    return Response.json(reply(title + '\nОтправиться на остров теперь можно с восточного берега.'))
+    assert.equal(body.text.format.name, 'draft_news')
+    return Response.json(reply(JSON.stringify({ headline: title, lead: 'Отправиться на остров теперь можно с восточного берега.', bullets: [] })))
   }
   const cycle = () => runNewsCycle(storage, env, send, now, () => now)
   assert.equal((await cycle()).translated, 1)
@@ -99,4 +101,43 @@ test('unreadable budget and oversized input stop before contacting OpenAI', asyn
   await storage.put('sol-cost-v1', { [day]: -1 })
   await assert.rejects(client.run('', input), /budget/)
   assert.equal(calls, 0)
+})
+
+test('a provider redirect cannot send the key to another endpoint', async () => {
+  let calls = 0
+  const client = newsAI(env, store(), async (url, opts) => {
+    calls++
+    assert.equal(opts.redirect, 'manual')
+    return Response.redirect('https://example.org/', 307)
+  })
+  await assert.rejects(client.run('', input), /request failed/)
+  assert.equal(calls, 1)
+})
+
+test('the structured review cannot smuggle text through OK or add an extra line', async () => {
+  const valid = { headline: 'Заголовок', lead: 'Детали', bullets: ['- Один пункт'] }
+  const ask = (data, review = true) => newsAI(env, store(), async () =>
+    Response.json(reply(JSON.stringify(data)))).run('', { ...input, review })
+  assert.equal((await ask({ ...valid, verdict: 'EDIT' })).response, 'EDIT\nЗаголовок\nДетали\n- Один пункт')
+  await assert.rejects(ask({ ...valid, verdict: 'OK' }), /verdict/)
+  await assert.rejects(ask({ ...valid, verdict: 'EDIT', lead: 'Раз\nДва' }), /fields/)
+  await assert.rejects(ask({ ...valid, verdict: 'EDIT' }, false), /verdict/)
+})
+
+test('a blank structured draft gets one independent review without accepting empty news', async () => {
+  const { translateWithReview } = await import('./worker.mjs')
+  const item = { title: 'New ferry route', body: 'A ferry now connects the eastern shore to the island.' }
+  for (const verdict of ['EDIT', 'OK', 'HOLD']) {
+    const empty = { headline: '', lead: '', bullets: [] }
+    let calls = 0
+    const ai = newsAI(env, store(), async () => {
+      const result = calls++ === 0 ? empty : verdict === 'EDIT'
+        ? { verdict, headline: 'На остров запустили паром', lead: 'Отправиться на остров теперь можно с восточного берега.', bullets: [] }
+        : { verdict, ...empty }
+      return Response.json(reply(JSON.stringify(result)))
+    })
+    const reviewed = await translateWithReview(ai, item, async () => true, true)
+    assert.equal(calls, 2)
+    assert.equal(Boolean(reviewed.translation), verdict === 'EDIT')
+  }
 })

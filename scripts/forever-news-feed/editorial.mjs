@@ -10,6 +10,7 @@ export function cleanProse(line) {
     .replace(/Хайжал Саммит/gu, 'Hyjal Summit')
     .replace(/пластинчат(?:ых доспехах|ые доспехи)/gu, phrase => phrase.endsWith('ах') ? 'латах' : 'латы')
     .replace(/, делая (?:их|рейды|подземелья) более доступными для широкого спектра (?:рейдовых )?групп[.!]?$/iu, '.')
+    .replace(/(\d+[–-]\d+)-го уровней(?!\p{L})/gu, '$1 уровней')
     .replace(/любимые mounts(?!\p{L})/gu, 'любимые маунты')
     .replace(/^Техническое обслуживание в регионе NA (?:теперь )?продлено до /u, 'В Северной Америке техработы продлили до ')
     .replace(/^Техническое обслуживание (.+?) продлено$/u, 'В $1 продлили техработы')
@@ -84,12 +85,17 @@ export function supportedProse(text, source = '') {
   if (/тканев\p{L}* (?:брон|доспех|экипиров)/iu.test(text) && !/\bcloth\b/i.test(source)) return false
   if (/\bwhat is (?:the )?shamans?[’']? niche\b[^?]*\?/i.test(source) &&
       /ниш\p{L}* [^.!?]{0,40}не определен/iu.test(text)) return false
+  if (/what about Restoration Shamans\?/i.test(source) && /шаман/iu.test(text) &&
+      /не (?:обсуждал|говорил|упоминал|затрагивал|рассмотрел)/iu.test(text) &&
+      !/(?:did not|didn['’]t|never) (?:discuss|mention|talk about) (?:restoration )?shamans/i.test(source)) return false
   // Non-ASCII names can be legitimate (e.g. a guild). Require the actual
   // source spelling before accepting a stray word from another language.
   for (const [word] of text.matchAll(/\p{Script=Latin}+/gu)) {
     if (/[^\x00-\x7f]/u.test(word) && !source.includes(word)) return false
   }
   if (!/\d/.test(text)) return true
+  if (/(?:одн(?:а|ой|у) из|друг(?:ая|ой)|неизвестн(?:ая|ой)) способност|(?:^|[.!?] )у способности,|(?:одн(?:о|ого) из|другое) заклинани/iu.test(text) &&
+      !/[«»]/.test(text)) return false
   const evidence = [...numbers(source, true)]
   for (const [amount, kind] of numbers(text, false)) {
     if (!evidence.some(([value, type]) => amount === value && kind === type)) return false
