@@ -27,3 +27,22 @@ test('a fluent summary must retain the actual loot button and numeric requiremen
   assert.equal(retainsDetails({ ...verified, description: 'В рейде на 120 игроков.' }, verified), false)
   assert.equal(retainsDetails({ ...verified, title: 'Кнопка «Не откажусь»' }, verified), true)
 })
+
+test('keeps copyable waypoints with their own faction and vendor', () => {
+  const one = '/way #1420 83.2 69.6'
+  const two = '/way #1422 43.0 84.2'
+  const vendors = (a, b) => ({ title: 'Выкройки', description: 'Где купить',
+    highlights: ['Орда — Werg Thickblade. ' + a, 'Альянс — Leonard Porter. ' + b] })
+  const baseline = vendors(one, two)
+  assert.equal(retainsDetails(baseline, baseline), true)
+  assert.equal(retainsDetails(vendors(two, one), baseline), false)
+  assert.equal(retainsDetails(vendors('83.2, 69.6 (зона 1420)', two), baseline), false)
+  assert.equal(retainsDetails(vendors(one + '1', two), baseline), false)
+})
+
+test('verified reward names must remain searchable', () => {
+  const source = 'For World of Warcraft, this reward is Cuddly Sapphire Grrgle, another Murloc plushie.'
+  const verified = { title: 'Подарок', description: 'Можно получить Cuddly Sapphire Grrgle.' }
+  assert.equal(retainsDetails({ title: 'Подарок', description: 'Заберите плюшевого мурлока.' }, verified, [], source), false)
+  assert.equal(retainsDetails(verified, verified, [], source), true)
+})

@@ -14,10 +14,27 @@ function coversNumbers(expected, actual) {
   return figures(expected).every(value => available.has(value))
 }
 
-export function retainsDetails(candidate, verified, abilities = []) {
+function coversWaypoints(expected, actual) {
+  const way = /\/way #\d+ \d+(?:\.\d+)? \d+(?:\.\d+)?(?!\d|\.\d)/g
+  for (const line of expected) {
+    for (const [command] of line.matchAll(way)) {
+      const names = line.match(/[A-Z][a-z']+(?: [A-Z][a-z']+)+/g) ?? []
+      const faction = /^(Орда|Альянс) —/u.exec(line)?.[1]
+      const matches = actual.filter(part => part.match(way)?.includes(command))
+      if (matches.length !== 1 || matches[0].match(way).length !== 1 || names.some(name => !matches[0].includes(name)) ||
+          (faction && !matches[0].includes(faction))) return false
+    }
+  }
+  return true
+}
+
+export function retainsDetails(candidate, verified, abilities = [], body = '') {
   const lines = digest => [digest.title, digest.description, ...(digest.highlights ?? [])].filter(Boolean)
   const actual = lines(candidate)
   if (!coversNumbers(lines(verified).join('\n'), actual.join('\n'))) return false
+  if (!coversWaypoints(lines(verified), actual)) return false
+  const reward = /For World of Warcraft, this reward is ([A-Z][A-Za-z' -]+),/u.exec(body)?.[1]
+  if (reward && verified.description?.includes(reward) && !actual.some(line => line.includes(reward))) return false
   if (verified.title.includes('«Не откажусь»') && !actual.some(line => line.includes('Не откажусь'))) return false
   const render = digest => newsLines({ ...digest, abilities }).join('\n')
   const before = render(verified)

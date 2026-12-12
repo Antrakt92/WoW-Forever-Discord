@@ -864,7 +864,7 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
       digest.title === FALLBACK_TITLE || digest.description === FALLBACK_DETAIL ||
       (item.body && !digest.description)
     const verified = await directBrief(item)
-    if (verified && (invalid || !retainsDetails(digest, verified, item.abilities))) {
+    if (verified && (invalid || !retainsDetails(digest, verified, item.abilities, item.body))) {
       console.info('Using verified news summary', { id: item.id, reason: invalid ? 'review' : 'coverage' })
       return { translation: verified }
     }
