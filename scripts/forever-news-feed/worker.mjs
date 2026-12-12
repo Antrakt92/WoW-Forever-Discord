@@ -1,3 +1,4 @@
+import { newsAI } from './sol.mjs'
 import { inspectDraft } from './cloud-editor.mjs'
 import { skillChanges } from './tuning.mjs'
 import { sourceBrief } from './source-brief.mjs'
@@ -964,7 +965,7 @@ export async function runNewsCycle(storage, env, transport = fetch, now = Date.n
     publisherError = new Error('Cannot verify current Discord publisher settings')
     await storage.delete('publisherSettings')
   }
-  const cycle = await refresh(storage, env.AI, env.PUBLISH_SINCE, transport, now, clock, {
+  const cycle = await refresh(storage, newsAI(env, storage, transport, clock), env.PUBLISH_SINCE, transport, now, clock, {
     cloudEditor: env.AI_EDITOR === 'true',
     discordPublishSince: env.DISCORD_PUBLISH_SINCE,
     discordExistingIds: env.DISCORD_EXISTING_IDS,

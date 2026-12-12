@@ -1,0 +1,102 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { newsAI } from './sol.mjs'
+import { runNewsCycle } from './worker.mjs'
+
+const now = Date.parse('2026-12-11T18:00:00Z')
+const day = Math.floor(now / 86400000)
+const env = { NEWS_AI_PROVIDER: 'sol', OPENAI_API_KEY: 'test-only', AI_EDITOR: 'true', PUBLISH_SINCE: '2026-12-11T00:00:00Z' }
+const input = { messages: [{ role: 'system', content: 'check' }, { role: 'user', content: 'тест' }], max_tokens: 900 }
+function store() {
+  const values = new Map()
+  return {
+    async get(key) { return structuredClone(values.get(key)) },
+    async put(key, value) { values.set(key, structuredClone(value)) },
+    async transaction(fn) { return fn(this) },
+  }
+}
+function reply(text) {
+  return { status: 'completed', usage: { input_tokens: 300, output_tokens: 100 },
+    output: [{ type: 'reasoning' }, { type: 'message', role: 'assistant', status: 'completed',
+      content: [{ type: 'output_text', text }] }] }
+}
+
+test('Sol writes and verifies a story once through the news cycle', async () => {
+  const storage = store()
+  const title = 'На остров запустили паром'
+  const source = 'A ferry now connects the eastern shore to the island.'
+  let calls = 0
+  const send = async (url, opts) => {
+    if (url === 'https://www.wowhead.com/news/rss/forever') {
+      assert.doesNotMatch(JSON.stringify(opts), /test-only/)
+      return new Response('<rss><channel><item><title>New ferry route</title><link>https://www.wowhead.com/news=1/story</link>' +
+        '<pubDate>' + new Date(now - 60000).toUTCString() + '</pubDate><content:encoded><![CDATA[<p>' + source +
+        '</p>]]></content:encoded></item></channel></rss>')
+    }
+    assert.equal(url, 'https://api.openai.com/v1/responses')
+    assert.equal(opts.headers.authorization, 'Bearer test-only')
+    assert.equal(opts.redirect, 'error')
+    const body = JSON.parse(opts.body)
+    assert.equal(body.model, 'gpt-6.2-sol')
+    assert.equal(body.store, false)
+    const data = JSON.parse(body.input[1].content)
+    if (calls++) {
+      assert.equal(data.body, source)
+      assert.equal(data.draft.title, title)
+      return Response.json(reply('OK'))
+    }
+    assert.equal(data.article, source)
+    return Response.json(reply(title + '\nОтправиться на остров теперь можно с восточного берега.'))
+  }
+  const cycle = () => runNewsCycle(storage, env, send, now, () => now)
+  assert.equal((await cycle()).translated, 1)
+  assert.equal((await storage.get('news')).published[0].title, title)
+  assert.equal((await cycle()).translated, 0)
+  assert.equal(calls, 2)
+  assert.deepEqual(await storage.get('sol-cost-v1'), { [day]: 5000 })
+})
+
+test('budget survives a restart and an ambiguous timeout without leaking error text', async () => {
+  const storage = store()
+  let calls = 0
+  const run = () => newsAI(env, storage, async () => {
+    calls++
+    throw new Error('test-only')
+  }, () => now).run('', input)
+  await storage.put('sol-cost-v1', { [day - 31]: 4960000, [day - 32]: 2000000 })
+  await assert.rejects(run, /^Error: Sol request failed$/)
+  await assert.rejects(run, /budget reached/)
+  assert.equal(calls, 1)
+  const saved = await storage.get('sol-cost-v1')
+  assert.ok(saved[day] > 25000)
+  assert.equal(saved[day - 32], undefined)
+})
+
+test('unconfigured defaults to Workers AI, explicit Sol never silently switches providers', async () => {
+  const ai = {}
+  assert.equal(newsAI({ AI: ai }), ai)
+  for (const change of [{ OPENAI_API_KEY: '' }, { AI_EDITOR: 'false' }, { NEWS_AI_PROVIDER: 'typo' }]) {
+    const client = newsAI({ ...env, ...change }, store(), () => assert.fail())
+    await assert.rejects(client.run('', input), /settings/)
+  }
+})
+
+test('no partial response, refusal, invalid usage or error page is submitted as a draft', async () => {
+  for (const change of [{ status: 'incomplete' }, { usage: null }, { output: [] },
+    { output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'refusal' }] }] },
+    { usage: { input_tokens: -1, output_tokens: 25 } }, null]) {
+    const client = newsAI(env, store(), async () => change ? Response.json({ ...reply('OK'), ...change }) :
+      new Response('test-only', { status: 429 }))
+    await assert.rejects(client.run('', input), /Invalid Sol|Sol request failed/)
+  }
+})
+
+test('unreadable budget and oversized input stop before contacting OpenAI', async () => {
+  const storage = store()
+  let calls = 0
+  const client = newsAI(env, storage, () => { calls++ })
+  await assert.rejects(client.run('', { ...input, messages: [{ content: 'я'.repeat(33000) }, {}] }), /input/)
+  await storage.put('sol-cost-v1', { [day]: -1 })
+  await assert.rejects(client.run('', input), /budget/)
+  assert.equal(calls, 0)
+})
