@@ -1,6 +1,7 @@
 import { classLabels } from '../forever-interactions/commands.mjs'
 import { isClassName, isClassHeading } from '../forever-spell-icons/ability-line.mjs'
-import { comparisonLine } from '../forever-patch-feed/comparisons.mjs'
+import { comparisonLine, recipeAmounts } from '../forever-patch-feed/comparisons.mjs'
+import { splitProfessions, recipeBlock, developerComment } from '../forever-patch-feed/professions.mjs'
 
 const classPoint = /^(\p{L}+(?:-\p{L}+)?)[.:] (.+)$/u
 const quantity = /(?<![\p{L}\d.,+−–—/-])[+−-]?\d+(?:[.,]\d+)?(?:[–-]\d+(?:[.,]\d+)?)?(?:%| (?:минут(?:а|ы)?|час(?:а|ов)?|игрок(?:а|ов)?))(?![\p{L}\d])/gu
@@ -15,7 +16,7 @@ function recipe(point) {
   for (const entry of match[2].split('. ')) {
     const pair = /^(\p{L}.{0,64}?) — (\d{1,5}) → (\d{1,5})$/u.exec(entry)
     if (!pair || /[→\d]/u.test(pair[1])) return
-    lines.push('• ' + literal(pair[1]) + ' — ' + pair[2] + ' → **' + pair[3] + '**')
+    lines.push('• ' + literal(pair[1]) + ' — ' + recipeAmounts(pair[2], pair[3]))
   }
   return lines.join('\n')
 }
@@ -65,16 +66,21 @@ export function newsLines({ status, description, highlights, abilities }, legacy
   const points = legacy ? (highlights ?? []).filter(point => point !== description) : readablePoints(description, highlights ?? [])
   if (description) lines.push(format(description), ...(points.length ? [''] : []))
   let previous
-  for (const point of points) {
-    const label = !legacy && classPoint.exec(point)
-    const role = label && isClassHeading(label[1]) && label
-    const ingredients = !legacy && !role && recipe(point)
-    const current = role?.[1] || (ingredients ? 'recipe' : undefined)
-    if ((current !== previous || ingredients) && lines.at(-1)) lines.push('')
-    // Group headings with the first line to avoid orphaning them at the embed limit.
-    const heading = role && previous !== current ? '**' + current + '**\n' : ''
-    lines.push(ingredients || heading + '• ' + format(role ? role[2] : point))
-    previous = current
+  const groups = legacy ? [{ lines: points }] : splitProfessions({ key: 'professions', title: 'Профессии', lines: points })
+  for (const group of groups) {
+    const profession = group.title && group.title !== 'Профессии' ? group.title : undefined
+    for (const [index, point] of group.lines.entries()) {
+      const label = !legacy && classPoint.exec(point)
+      const role = label && isClassHeading(label[1]) && label
+      const ingredients = !legacy && !role && (recipe(point) || recipeBlock(point, literal, literal))
+      const comment = !legacy && developerComment(point, literal)
+      const current = profession || role?.[1] || (ingredients ? 'recipe' : undefined)
+      if ((current !== previous || ingredients || comment) && lines.at(-1)) lines.push('')
+      // Group headings with the first line to avoid orphaning them at the embed limit.
+      const heading = (profession ? index === 0 : role && previous !== current) ? '**' + current + '**\n' : ''
+      lines.push(heading + (ingredients || comment || '• ' + format(role ? role[2] : point)))
+      previous = current
+    }
   }
   return lines
 }

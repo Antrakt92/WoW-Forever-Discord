@@ -58,6 +58,10 @@ function comparison(before, after, unit, effect, rank) {
   return { text: (sign[tag] ?? '') + amounts + suffix + delta, compact: amounts + delta, tag }
 }
 
+export function recipeAmounts(before, after) {
+  return comparison(before, after).compact
+}
+
 // A source can name a whole rank range but quote values for only a few of its ranks.
 function missingRankNote(first, last, rows) {
   if (!first || rows.length === last - first + 1) return ''

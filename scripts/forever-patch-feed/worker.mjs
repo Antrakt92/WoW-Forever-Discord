@@ -1,6 +1,7 @@
 import { afterSync, guildRequest, indexPatch, probeBot, subscriptionSweep } from './guild.mjs'
 import { publishRequest } from '../forever-spell-icons/publisher.mjs'
 import { findNamedAbilities } from '../forever-spell-icons/ability-line.mjs'
+import { withEntities } from '../forever-spell-icons/entities.mjs'
 import { spellbookLookup } from '../forever-spell-icons/spellbook-cache.mjs'
 import { emojiRegistry, resolveEmojis } from '../forever-spell-icons/registry.mjs'
 export { SpellEmojis } from '../forever-spell-icons/registry.mjs'
@@ -775,7 +776,9 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
       const showSpellIcons = entry.date >= spellIconsSince
       const withAbilities = owner.bot ? { ...article, abilities: await patchAbilities(article, lookup) } : article
       const emojis = owner.bot
-        ? await resolvePatchIcons(env, store, record, owner.bot, withAbilities.abilities)
+        ? await resolvePatchIcons(env, store, record, owner.bot, withEntities(
+          article.sections.flatMap(section => section.lines).join('\n'),
+          [...withAbilities.abilities, ...(article.items ?? [])]))
         : undefined
       try {
         const payloads = formatPatch(entry, withAbilities, compact ? COMPACT_MESSAGE_BYTES : Infinity, showSpellIcons, emojis)

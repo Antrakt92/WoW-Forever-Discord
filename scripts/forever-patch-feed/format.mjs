@@ -3,6 +3,9 @@ import { patchStatus } from '../forever-spell-icons/status.mjs'
 import { comparisonLine, spellRanks } from './comparisons.mjs'
 import { validTexture } from '../forever-spell-icons/spellbook.mjs'
 import { abilityLine } from '../forever-spell-icons/ability-line.mjs'
+import { entityIcon, withEntities } from '../forever-spell-icons/entities.mjs'
+import { itemIconsById, itemNamesById } from '../forever-spell-icons/item-icons.mjs'
+import { splitProfessions, recipeBlock, developerComment } from './professions.mjs'
 
 export const SITE = 'https://foreverchanges.pro'
 export const NOTES = '/ru/patch-notes'
@@ -417,6 +420,37 @@ function linkedAbilities(body) {
   return [...identities.values()].filter(({ id }) => !conflicting.has(id))
 }
 
+// The image and caption can be separate links. Require the exact same item
+// URL and tooltip ID, and reject conflicting identities before adding art.
+function linkedItems(body) {
+  const links = new Map()
+  for (const link of descendants(body, n => n.tag === 'a')) {
+    const url = attr(link.attrs, 'href')
+    const id = /^\/ru\/item\/([1-9]\d{0,8})\/[a-z0-9-]+$/.exec(url)?.[1]
+    if (!id || id !== attr(link.attrs, 'data-tip')) continue
+    const row = links.get(url) ?? { id, names: new Set(), icons: new Set() }
+    const name = normalize(nodeText(link))
+    if (name) row.names.add(name)
+    for (const img of descendants(link, n => n.tag === 'img')) {
+      row.icons.add(/^\/icon\/([\w-]+)\.jpg$/.exec(attr(img.attrs, 'src'))?.[1])
+    }
+    links.set(url, row)
+  }
+  const byName = new Map()
+  for (const { id, names, icons } of links.values()) {
+    if (itemIconsById[id]) icons.add(itemIconsById[id])
+    for (const name of names) {
+      if (name.length > 100) continue
+      const texture = [...icons][0]
+      if (names.size !== 1 || icons.size !== 1 || !validTexture(texture) ||
+          itemNamesById[id] && itemNamesById[id] !== name ||
+          byName.has(name) && byName.get(name)?.id !== id) byName.set(name, null)
+      else byName.set(name, { id, name, texture })
+    }
+  }
+  return [...byName.values()].filter(Boolean).slice(0, 32)
+}
+
 const blizzardPreamble = /^Что говорит список изменений Blizzard\s*[:.]?$/iu
 
 export function readArticle(html) {
@@ -504,13 +538,16 @@ export function readArticle(html) {
   const abilities = linkedAbilities(body)
   const article = { sections, official: [...official], officialCoverage: [...officialCoverage], provenance }
   if (abilities.length) article.abilities = abilities
+  const items = linkedItems(body)
+  if (items.length) article.items = items
   return article
 }
 
 function splitDescription(text, limit = 3900) {
   const result = []
   while (text.length > limit) {
-    const newline = text.lastIndexOf('\n', limit)
+    const block = text.lastIndexOf('\n\n', limit)
+    const newline = block > limit / 2 ? block : text.lastIndexOf('\n', limit)
     const space = text.lastIndexOf(' ', limit)
     let end = newline > limit / 2 ? newline : space > limit / 2 ? space : limit
     end = inlineBoundary(text, end)
@@ -648,6 +685,12 @@ function readableSections(article, status, entryTitle) {
 function bullets(section, showSpellIcons, abilities, emojis, dataOnly, entryTitle) {
   const render = line => emojis ? abilityLine(line, abilities, emojis, markdown) : bulletText(line, showSpellIcons)
   const blocks = section.lines.map(line => {
+    const comment = developerComment(line, render)
+    if (comment) return comment
+    if (section.key === 'professions') {
+      const recipe = recipeBlock(line, render, markdown)
+      if (recipe) return recipe
+    }
     if (section.key === 'general') {
       const source = (dataOnly && snapshotLead.exec(line)) || cacheLead.exec(line)
       if (source) {
@@ -684,7 +727,8 @@ export function formatPatch(entry, article, byteLimit = Infinity,
   const entryTitle = entry.title.replace(/\s+\d{4}\s+г\.$/u, '')
     .replace(/^Объявлено на (\d{1,2} \p{L}+), (\d{1,2} \p{L}+)$/u, 'Анонс от $2 · изменения на $1')
     .replace(/,\s+(?=\d)/, ' ')
-  const sections = readableSections(article, status, entryTitle)
+  const sections = readableSections(article, status, entryTitle).flatMap(splitProfessions)
+    .map(section => section.icon ? section : { ...section, icon: entityIcon(section.title) })
   const directBlizzard = Boolean(officialLink(entry.link))
   const kind = directBlizzard || provenance === 'official' ? 'Хотфикс Blizzard'
     : provenance === 'game-data' ? 'Изменения из игровых данных' : undefined
@@ -694,9 +738,21 @@ export function formatPatch(entry, article, byteLimit = Infinity,
   const embeds = [header]
   const general = []
   for (const section of sections) {
+    const spells = abilities?.filter(({ id }) => id.startsWith(section.key + '-')) ?? []
+    if (emojis && article.items && !Object.hasOwn(colors, section.key)) {
+      for (const item of article.items) {
+        if (section.lines.some(line => line.includes(item.name))) spells.push(item)
+      }
+    }
     const description = bullets(section, showSpellIcons,
-      abilities?.filter(({ id }) => id.startsWith(section.key + '-')), emojis, provenance === 'game-data', entryTitle)
-    if (!section.icon) {
+      emojis ? withEntities(section.lines.join('\n'), spells) : spells, emojis, provenance === 'game-data', entryTitle)
+    if (section.key === 'professions' && section.lines.every(line => line.startsWith('Blizzard: '))) {
+      for (const part of splitDescription(description, descriptionLimit)) {
+        embeds.push({ description: part, color: 0x429dde })
+      }
+      continue
+    }
+    if (!section.icon && section.key !== 'professions') {
       general.push(`**${shorten(markdown(section.title), 256)}**\n${description}`)
       continue
     }

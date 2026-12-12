@@ -12,6 +12,21 @@ function article(body) {
   return readArticle(extractArticle(html, articleIndex(html).get(anchor)))
 }
 
+test('gear art needs matching image and caption IDs, ambiguous elixirs need a verified item link', () => {
+  const link = (id, text) => '<a href="/ru/item/' + id + '/test" data-tip="' + id + '">' + text + '</a>'
+  const read = text => article('<section data-topic="items"><h3>Предметы</h3><ul><li>' + text + '</li></ul></section>')
+  const img = '<img src="/icon/inv_misc_monsterclaw_01.jpg">'
+  const name = 'Кровавые атакующие когти'
+  assert.equal(read(link(280068, img) + link(280067, name)).items, undefined)
+  assert.equal(read(link(13447, name)).items, undefined)
+  assert.equal(read(link(13447, 'Эликсир мудрецов')).items[0].texture, 'inv_potion_29')
+  assert.equal(read(link(13447, 'Эликсир мудрецов') + link(250338, 'Эликсир мудрецов')).items, undefined)
+  const gear = read(link(280068, img) + link(280068, name))
+  const code = '<:wow_aaaaaaaaaaaaaaaaaaaaaaaa:123456789012345678>'
+  const cards = formatPatch(entry, gear, Infinity, true, new Map([['inv_misc_monsterclaw_01', code]]))
+  assert.ok(JSON.stringify(cards).includes(code + '\u00a0' + name))
+})
+
 test('preserves spellbook identity and texture only from consistent linked abilities', () => {
   const img = texture => `<img src="/icon/${texture}.jpg">`
   const spell = (id, href, texture, name) =>

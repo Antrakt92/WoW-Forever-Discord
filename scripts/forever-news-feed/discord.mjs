@@ -1,4 +1,5 @@
 import { newsLines } from './layout.mjs'
+import { withEntities } from '../forever-spell-icons/entities.mjs'
 import { newsTransport, checkedNewsEdit, newsFingerprint } from '../forever-spell-icons/publisher.mjs'
 import { newsStatus } from '../forever-spell-icons/status.mjs'
 import { destinationVerified, discordBot, messageAuthor, publicationEndpoints } from '../forever-spell-icons/discord-bot.mjs'
@@ -67,7 +68,7 @@ export function newsCard(article, { legacy = false } = {}) {
 
 export function newsTextures(card, abilities = []) {
   const description = card.embeds[0].description ?? ''
-  return [...new Set([...classTextures(description), ...findNamedAbilities(description, abilities).map(a => a.texture)])]
+  return [...new Set([...classTextures(description), ...findNamedAbilities(description, withEntities(description, abilities)).map(a => a.texture)])]
 }
 
 export function withNewsEmojis(card, abilities, emojis) {
@@ -76,7 +77,7 @@ export function withNewsEmojis(card, abilities, emojis) {
   const lines = embed.description.split('\n')
   let remaining = MAX_DESCRIPTION - embed.description.length
   const description = lines.map(line => {
-    const decorated = withClassIcons(abilityLine(line, abilities, emojis, value => value), emojis)
+    const decorated = withClassIcons(abilityLine(line, withEntities(line, abilities), emojis, value => value), emojis)
     const cost = decorated.length - line.length
     if (cost > remaining) return line
     remaining -= cost

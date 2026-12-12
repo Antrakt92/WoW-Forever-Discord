@@ -2,11 +2,28 @@ import { reviewedBrief } from './brief.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { translateArticle } from './worker.mjs'
-import { newsCard } from './discord.mjs'
+import { newsCard, newsTextures, withNewsEmojis } from './discord.mjs'
 import { abilityLine } from '../forever-spell-icons/ability-line.mjs'
 
 const card = { id: '765432', title: 'Усиления на младших рангах', date: 1797011804000 }
 const description = (highlights, options = {}) => newsCard({ ...card, highlights, ...options }).embeds[0].description
+
+test('news groups consecutive recipes with real icon keys and preserves text when art is unavailable', () => {
+  const base = newsCard({ ...card, highlights: [
+    'Алхимия: «Настой титанов». Кровь Грома — 30 → 20.',
+    'Алхимия: «Эликсир фаланги» теперь требует 2 шт. «Солнечник» (было 4).',
+    'Blizzard: «Меняем стоимость».',
+  ] })
+  const textures = newsTextures(base)
+  assert.deepEqual(textures, ['trade_alchemy', 'inv_potion_62', 'trade_alchemy_dpotion_a25'])
+  const codes = new Map(textures.map((texture,i) => [texture, '<:wow_' + String(i).repeat(24) + ':123456789012345678>']))
+  const result = withNewsEmojis(base, [], codes).embeds[0].description
+  for (const code of codes.values()) assert.equal(result.split(code).length, 2)
+  assert.ok(result.includes('Солнечник — 4 → **2** (−50%)'))
+  assert.ok(result.includes('**Комментарий Blizzard**'))
+  assert.equal(result.replace(/<:wow_\d+:\d+>\u00a0/g, ''), base.embeds[0].description)
+  assert.equal(withNewsEmojis(base, [], new Map()), base)
+})
 
 test('class sections keep contiguous abilities together, preserve order and leave exact names available to icons', () => {
   const highlights = [
@@ -28,15 +45,15 @@ test('class sections keep contiguous abilities together, preserve order and leav
 test('recipe rows require explicit quantities and keep items with their recipe', () => {
   const recipe = '«Настой титанов». Кровь Грома — 30 → 20. Масло каменного угря — 10 → 6.'
   const output = description([recipe, '«Сильнейшее зелье маны». Снолист — 3 → 2. Ледяной зев — 2 → 1.'])
-  assert.equal(output, '**Настой титанов**\n• Кровь Грома — 30 → **20**\n• Масло каменного угря — 10 → **6**\n\n' +
-    '**Сильнейшее зелье маны**\n• Снолист — 3 → **2**\n• Ледяной зев — 2 → **1**')
+  assert.equal(output, '**Настой титанов**\n• Кровь Грома — 30 → **20** (−33,33%)\n• Масло каменного угря — 10 → **6** (−40%)\n\n' +
+    '**Сильнейшее зелье маны**\n• Снолист — 3 → **2** (−33,33%)\n• Ледяной зев — 2 → **1** (−50%)')
   const qualified = recipe + ' Только в столице.'
   assert.equal(description([qualified]), '• ' + qualified)
 })
 
 test('unsupported structures stay literal, markdown stays escaped, existing comparisons are not formatted twice', () => {
   assert.equal(description(['Маг увеличил урон *только* на PTR.']), '• Маг увеличил урон \\*только\\* на PTR.')
-  assert.equal(description(['«Эликсир_А». Трава~ — 4 → 2.']), '**Эликсир\\_А**\n• Трава\\~ — 4 → **2**')
+  assert.equal(description(['«Эликсир_А». Трава~ — 4 → 2.']), '**Эликсир\\_А**\n• Трава\\~ — 4 → **2** (−50%)')
   const s = description(['Паладин. Урон увеличен с 10% до 20%.'], { status: '🟢 Уже в игре' })
   assert.ok(s.includes('10% → **20%** (+100%)'))
   assert.ok(!s.includes('****'))
@@ -63,7 +80,7 @@ test('new articles pass the translation checks and render as structured points i
   for (const [title, body, response, wanted] of [
     ['Alchemy adjustments', 'A blue potion now requires 2 Dreamfoil (was 3) and 1 Icecap (was 2).',
       'На зелье нужно меньше трав\nИзменили рецепт синего зелья.\n- «Синее зелье». Снолист — 3 → 2. Ледяной зев — 2 → 1.',
-      '**Синее зелье**\n• Снолист — 3 → **2**\n• Ледяной зев — 2 → **1**'],
+      '**Синее зелье**\n• Снолист — 3 → **2** (−33,33%)\n• Ледяной зев — 2 → **1** (−50%)'],
     ['Class buffs', 'Mage\nFrostbolt now slows the target.\nIce Barrier can be cast while moving.',
       'Магам изменили два заклинания\nЩит можно накладывать на ходу.\n- Маг. «Ледяная стрела» теперь замедляет цель.\n- Маг. «Ледяная преграда» теперь работает на ходу.',
       '**Маг**\n• «Ледяная стрела» теперь замедляет цель.\n• «Ледяная преграда» теперь работает на ходу.'],
