@@ -38,11 +38,19 @@ const unit = [
   ['min', /^(?:minutes?|mins?)\b|^мин(?:ут\p{L}*)?(?!\p{L})/iu],
   ['hour', /^(?:hours?|hrs?)\b|^час(?:а|ов)?(?!\p{L})/iu],
   ['sec', /^(?:seconds?|secs?)\b|^сек(?:унд\p{L}*)?(?!\p{L})/iu],
+  ['bosses', /^boss(?:es)?\b|^босс(?:а|ов)?(?!\p{L})/iu],
   ['players', /^(?:players?|man)\b|^игрок(?:а|ов)?(?!\p{L})/iu],
   ['%', /^%/u],
 ]
 
+const counts = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve']
+
 function* numbers(input, english) {
+  // A spelled-out boss count must never validate an unrelated amount or a player count.
+  if (english) input = input.replace(/\b[a-z]+(?= bosses?\b)/gi, word => {
+    const n = counts.indexOf(word.toLowerCase())
+    return n < 0 ? word : String(n)
+  })
   const text = normalizePercentUnits(input)
     .replace(/\b(?:one|an?) (hour|minute|second)\b/gi, '1 $1')
     .replace(english ? /(?<=\d),(?=\d{3}(?:[^\d]|$))/g :

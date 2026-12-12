@@ -406,3 +406,27 @@ test('an offline spellbook can recover on a later check without changing the sav
   assert.equal(state.published[0].catalogIncomplete, undefined)
   assert.equal(log.ai, 0)
 })
+
+test('Sol reviews a changed recognized source before one edit and never reposts it', async () => {
+  const { storage, log, config, fetcher } = await fixture(true)
+  Object.assign(config, { AI_EDITOR: 'true', NEWS_AI_PROVIDER: 'sol', OPENAI_API_KEY: 'test-only', PUBLISH_SINCE: start })
+  storage.transaction = fn => fn(storage)
+  let calls = 0
+  const draft = { headline: 'В лаунчере появилась вкладка PTR', lead: 'Обновление на тестовые серверы пока не установили.', bullets: [] }
+  const transport = (url, opts) => {
+    if (url === 'https://www.wowhead.com/news/rss/forever') return new Response(
+      '<rss><channel><item><title>New PTR option</title><link>https://www.wowhead.com/news=1/story</link>' +
+      '<pubDate>' + new Date(article.date).toUTCString() + '</pubDate><content:encoded><![CDATA[<p>' +
+      'PTR servers have not been updated yet. Blizzard is removing the Forever Beta and adding a new WoW: Forever PTR option.' +
+      '</p>]]></content:encoded></item></channel></rss>')
+    if (url !== 'https://api.openai.com/v1/responses') return fetcher(url, opts)
+    const value = calls++ ? { verdict: 'OK', headline: '', lead: '', bullets: [] } : draft
+    return Response.json({ status: 'completed', usage: { input_tokens: 300, output_tokens: 100 },
+      output: [{ type: 'message', role: 'assistant', status: 'completed',
+        content: [{ type: 'output_text', text: JSON.stringify(value) }] }] })
+  }
+  for (const tick of [now, now + 300000]) await runNewsCycle(storage, config, transport, tick, () => tick)
+  assert.equal(calls, 2)
+  assert.deepEqual(log.writes.map(w => w.method), ['POST', 'PATCH'])
+  assert.equal(log.writes[1].body.embeds[0].title, draft.headline)
+})

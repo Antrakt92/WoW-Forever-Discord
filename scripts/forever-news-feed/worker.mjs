@@ -1,3 +1,4 @@
+import { retainsDetails } from './coverage.mjs'
 import { newsAI } from './sol.mjs'
 import { inspectDraft } from './cloud-editor.mjs'
 import { skillChanges } from './tuning.mjs'
@@ -313,6 +314,7 @@ function stagedHotfixNotice(body) {
 
 // Match the terms in the English source before correcting a model's known mistranslations.
 const glossary = [
+  [/\bNeed and Greed\b/i, 'Loot buttons: Need = «Нужно», Greed = «Не откажусь». Use the exact labels.'],
   [/\bUndermine Reals?\b/i, 'Undermine Real = currency, retain the name Undermine Real. Crates are boxes bought with currency, not dungeons. Resource costs = количество материалов для изготовления, not auction prices.'],
   [/\bStrider Kick\b/i, 'Strider Kick = Удар долгонога', [[/Рык стрелка/giu, 'Удар долгонога']]],
   [/\bAimed Shot\b/i, 'Aimed Shot = Прицельный выстрел', [[/Выстрелом по цели/giu, 'Прицельным выстрелом']]],
@@ -647,7 +649,7 @@ export async function translateWithReview(ai, item, reserve, cloudEditor = false
 }
 
 export async function refresh(storage, ai, startAt, transport = fetch, now = Date.now(), clock = Date.now,
-  { discordPublishSince, discordExistingIds, getAbilities, editPublished, cloudEditor = false } = {}) {
+  { discordPublishSince, discordExistingIds, getAbilities, editPublished, cloudEditor = false, solFirst = false } = {}) {
   const started = clock()
   const currentTime = () => now + Math.max(0, clock() - started)
   const cutoff = Date.parse(startAt)
@@ -824,7 +826,8 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
   if (sourceError) throw sourceError
   let translated = 0
   let attempted = 0
-  const slots = cloudEditor ? 2 : 1
+  const requireReview = cloudEditor || solFirst
+  const slots = requireReview ? 2 : 1
   const reserve = async (required = 1) => {
     if (attempted + required > MAX_PER_CHECK) return false
     const attemptDay = utcDay(currentTime())
@@ -845,7 +848,31 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
     }
     return true
   }
+  // Both new posts and source edits must pass the same editorial policy.
+  const compose = async item => {
+    if (!solFirst) {
+      const direct = await directBrief(item)
+      if (direct) return { translation: direct }
+    }
+    // A busy cycle defers the story. It must not silently switch writers.
+    if (!await reserve(slots)) return
+    const result = await translateWithReview(ai, item, reserve, requireReview)
+    if (!solFirst) return result
+
+    const digest = result.translation
+    const invalid = result.error || result.needsReview || !digest?.title ||
+      digest.title === FALLBACK_TITLE || digest.description === FALLBACK_DETAIL ||
+      (item.body && !digest.description)
+    const verified = await directBrief(item)
+    if (verified && (invalid || !retainsDetails(digest, verified, item.abilities))) {
+      console.info('Using verified news summary', { id: item.id, reason: invalid ? 'review' : 'coverage' })
+      return { translation: verified }
+    }
+    if (invalid) return { error: result.error ?? new TranslationQualityError('Unverified Sol summary') }
+    return result
+  }
   for (const item of queue) {
+    if (solFirst && attempted + slots > MAX_PER_CHECK) break
     // A replacement for a tracked article may need staging even when new deliveries are paused.
     if (!ready(item) || item.awaitingCapacity ||
         eligibleForDiscord?.(item) && !hasExistingSlot(item) && state.discordPrepared.length >= MAX_DISCORD_PREPARED) continue
@@ -858,9 +885,8 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
         console.warn('Ability lookup unavailable for Wowhead news', { id: item.id })
       }
     }
-    const direct = await directBrief({ ...item, abilities })
-    if (!direct && !await reserve(slots)) continue
-    const reviewed = direct ? { translation: direct } : await translateWithReview(ai, { ...item, abilities }, reserve, cloudEditor)
+    const reviewed = await compose({ ...item, abilities })
+    if (!reviewed) continue
     try {
       if (reviewed.error) throw reviewed.error
       if (eligibleForDiscord?.(item) && (reviewed.translation.description === FALLBACK_DETAIL || reviewed.translation.title === FALLBACK_TITLE)) {
@@ -917,11 +943,7 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
       }
       if (!handled) await refreshPublishedNews(storage, env, state, sourceById, {
         now: currentTime(), fetcher, sourceHash, getAbilities,
-        translate: async item => {
-          const direct = await directBrief(item)
-          if (direct) return { translation: direct }
-          return await reserve(slots) ? translateWithReview(ai, item, reserve, cloudEditor) : undefined
-        },
+        translate: compose,
       })
     } catch { console.warn('Published news update deferred') }
   }
@@ -976,6 +998,7 @@ export async function runNewsCycle(storage, env, transport = fetch, now = Date.n
   }
   const cycle = await refresh(storage, newsAI(env, storage, transport, clock), env.PUBLISH_SINCE, transport, now, clock, {
     cloudEditor: env.AI_EDITOR === 'true',
+    solFirst: env.NEWS_AI_PROVIDER === 'sol',
     discordPublishSince: env.DISCORD_PUBLISH_SINCE,
     discordExistingIds: env.DISCORD_EXISTING_IDS,
     editPublished: !publisherError && env.DISCORD_PUBLISH_SINCE ? { env, transport } : undefined,
@@ -1082,6 +1105,7 @@ export class NewsStore {
       state.day === utcDay(now)
     headers['x-feed-ai-attempts'] = String(state?.day === utcDay(now) ? state.attempts ?? 0 : 0)
     headers['x-feed-ai-limit'] = String(MAX_PER_DAY)
+    headers['x-feed-ai-policy'] = this.env.NEWS_AI_PROVIDER === 'sol' ? 'sol-first' : 'source-first'
     headers['x-feed-ai-editor'] = this.env.AI_EDITOR === 'true' ? 'enabled' : 'off'
     let issue
     if (staleSource) issue = 'source-stale'

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { newsAI } from './sol.mjs'
-import { runNewsCycle } from './worker.mjs'
+import { NewsStore, runNewsCycle } from './worker.mjs'
 
 const now = Date.parse('2026-12-11T18:00:00Z')
 const day = Math.floor(now / 86400000)
@@ -139,5 +139,62 @@ test('a blank structured draft gets one independent review without accepting emp
     const reviewed = await translateWithReview(ai, item, async () => true, true)
     assert.equal(calls, 2)
     assert.equal(Boolean(reviewed.translation), verdict === 'EDIT')
+  }
+})
+
+const ptrSource = 'PTR servers have not been updated yet. Blizzard is removing the Forever Beta and adding a new WoW: Forever PTR option.'
+const ptrDraft = { headline: 'В лаунчере появилась вкладка PTR', lead: 'Обновление на тестовые серверы пока не установили.', bullets: [] }
+
+async function ptrCycle({ verdict = 'OK', attempts = 0, body = ptrSource, outage = false } = {}) {
+  const storage = store()
+  await storage.put('news', { day: new Date(now).toISOString().slice(0, 10), attempts, queue: [], published: [] })
+  const requests = []
+  const send = async (url, opts) => {
+    if (url === 'https://www.wowhead.com/news/rss/forever') return new Response(
+      '<rss><channel><item><title>New PTR option</title><link>https://www.wowhead.com/news=9/story</link>' +
+      '<pubDate>' + new Date(now - 60000).toUTCString() + '</pubDate><content:encoded><![CDATA[<p>' +
+      body + '</p>]]></content:encoded></item></channel></rss>')
+    assert.equal(url, 'https://api.openai.com/v1/responses')
+    const name = JSON.parse(opts.body).text.format.name
+    requests.push(name)
+    if (outage) return new Response(null, { status: 503 })
+    return Response.json(reply(JSON.stringify(name === 'draft_news' ? ptrDraft : { verdict, headline: '', lead: '', bullets: [] })))
+  }
+  for (const tick of [now, now + 1000]) await runNewsCycle(storage, env, send, tick, () => tick)
+  return { requests, saved: await storage.get('news') }
+}
+
+test('Sol writes a recognized story before any source rule, once only', async () => {
+  const { requests, saved } = await ptrCycle({ attempts: 38 })
+  assert.deepEqual(requests, ['draft_news', 'review_news'])
+  assert.equal(saved.published[0].title, ptrDraft.headline)
+  assert.equal(saved.attempts, 40)
+})
+
+test('verified source fallback is used only after a hold or outage, and only on a matching source', async () => {
+  for (const outage of [false, true]) {
+    const { requests, saved } = await ptrCycle({ verdict: 'HOLD', outage })
+    assert.equal(requests.length, outage ? 1 : 2)
+    assert.equal(saved.published[0].title, 'В Battle.net вместо беты WoW Forever появился PTR')
+    const changed = await ptrCycle({ verdict: 'HOLD', outage, body: 'PTR servers have now been updated.' })
+    assert.deepEqual(changed.saved.published, [])
+    assert.equal(changed.saved.queue[0].failures, 1)
+  }
+})
+
+test('an unpaired quota slot defers even a recognized story', async () => {
+  const { requests, saved } = await ptrCycle({ attempts: 39 })
+  assert.deepEqual(requests, [])
+  assert.equal(saved.published.length, 0)
+  assert.equal(saved.queue.length, 1)
+  assert.equal(saved.attempts, 39)
+})
+
+test('the RSS status indicates selection policy without invoking a writer', async () => {
+  for (const [settings, policy] of [[env, 'sol-first'], [{}, 'source-first']]) {
+    const storage = store()
+    const result = await new NewsStore({ storage }, settings).fetch(new Request('https://news.internal/rss.xml'))
+    assert.equal(result.headers.get('x-feed-ai-policy'), policy)
+    assert.equal(await storage.get('sol-cost-v1'), undefined)
   }
 })
