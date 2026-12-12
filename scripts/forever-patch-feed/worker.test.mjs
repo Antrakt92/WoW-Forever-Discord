@@ -328,6 +328,22 @@ test('layout cutover preserves existing posts and still publishes future correct
   assert.match(JSON.stringify(worker.calls.at(-1).body), /30%/)
 })
 
+for (const [mode, time, options] of [
+  ['cutover', week, { PATCH_EDITORIAL_SINCE: new Date(week + 1).toISOString() }],
+  ['age', week + 86400_000, {}],
+]) test('a late source expansion cannot append archive parts after newer posts: ' + mode, async () => {
+  const worker = harness()
+  await worker.sync()
+  await worker.sync(options, time + 2)
+  worker.setPage(article('Дополнительное описание. '.repeat(400)), 'expanded')
+  await worker.sync(options, time + 3)
+  assert.deepEqual(worker.calls.map(call => call.method), ['POST'])
+  assert.ok(worker.data.get('patch:' + guid).hash)
+  worker.setPage(article('Эффект действует на 30% дольше.'), 'short')
+  await worker.sync(options, time + 4)
+  assert.deepEqual(worker.calls.map(call => call.method), ['POST', 'PATCH'])
+})
+
 test('a confirmed post removes its text in the same storage write as its receipt', async () => {
   const worker = harness()
   const inboxKey = 'inbox:' + guid

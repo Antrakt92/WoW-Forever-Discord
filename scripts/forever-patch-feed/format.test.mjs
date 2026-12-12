@@ -631,6 +631,39 @@ test('keep build details, avoiding redundant item cards and repeated technical p
   assert.match(formatPatch(build, input(' Важная деталь.'))[0].embeds.map(e => e.description).join('\n'), /Важная деталь/u)
 })
 
+test('a technical reissue cannot grow extra Discord messages from an unrelated item index', () => {
+  for (const [day, build, suffix] of [[5, '71309', 'изменились'], [9, '71346', 'отличается от хотфиксов, которые уже есть на сайте']]) {
+    const text = 'Клиент от ' + day + ' декабря, прочитанный из его файлов: Blizzard не публиковала к нему заметок. Он записывает в сам клиент серверные хотфиксы, и ни один талант, классовое заклинание, расовая способность или предмет не ' + suffix + '.'
+    const story = article('<p>' + text + '</p><details data-class="items"><summary>Предметы</summary>' +
+      '<p>Ни один предмет не изменился.</p><section><h4>Новые предметы</h4><ul><li>Посох</li></ul></section>' +
+      '<section><h4>Измененное оружие и доспехи</h4><ul>' + '<li>Наплечники</li>'.repeat(44) + '</ul></section>' +
+      '<section><h4>Измененные расходуемые и прочие предметы</h4><ul>' + '<li>Камень здоровья</li>'.repeat(133) + '</ul></section>' +
+      '<p>Ещё у 7 предметов изменилась только цена продажи.</p></details>')
+    const original = structuredClone(story)
+    for (const limit of [Infinity, 6500]) {
+      const cards = formatPatch({ ...entry, title: 'Сборка 1.60.1.' + build + ', ' + day + ' декабря 2026 г.' }, story, limit, true)
+      assert.equal(cards.length, 1)
+      assert.equal(cards[0].embeds.length, 1)
+      assert.match(cards[0].embeds[0].description, /серверные хотфиксы.*Новых правок/u)
+      assert.ok(cards[0].embeds[0].description.includes(entry.link))
+      assert.doesNotMatch(JSON.stringify(cards), /Камень здоровья|Посох|Наплечники|цена продажи/u)
+    }
+    assert.deepEqual(story, original)
+  }
+})
+
+test('large genuine item lists are counted without hiding actual patch mechanics', () => {
+  const story = article('<details data-class="items"><summary>Предметы</summary>' +
+    '<p>Эликсир действует 60 минут.</p><section><h4>Измененное оружие и доспехи</h4><ul>' +
+    '<li>Наплечники</li>'.repeat(44) + '<li>Бонус к силе увеличен с 10 до 15</li></ul></section><p>Ещё у 7 предметов изменилась только цена продажи.</p></details>')
+  const text = JSON.stringify(formatPatch(entry, story))
+  assert.match(text, /оружие и доспехи — 44/u)
+  assert.ok(text.includes('Бонус к силе увеличен 10 → **15** (+50%)'))
+  assert.match(text, /Эликсир действует 60 минут/u)
+  assert.match(text, /цена продажи/u)
+  assert.doesNotMatch(text, /Наплечники/u)
+})
+
 test('retain the exact qualifying detail in a one-change cache announcement', () => {
   const source = 'Хотфиксы к клиенту от 17 ноября, впервые замеченные 18 ноября между 20:47 и 20:54 UTC в кэшах, которые присылают игровые миры. Blizzard не публиковала к ним заметок. '
   const story = 'Предмет выпадает каждому участнику группы'

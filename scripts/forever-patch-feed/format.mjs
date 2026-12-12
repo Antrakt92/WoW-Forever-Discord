@@ -638,11 +638,33 @@ function combineSingleChange(sections) {
   return [{ ...lead, lines: [lead.lines[0].slice(0, -source[2].length) + full] }]
 }
 
+// A build may include a large database inventory even when the source explicitly
+// says that it only copied older hotfixes. Listing those records as new changes
+// is misleading. Keep the original article intact for delivery reconciliation.
+function itemNotes(section, isReissue) {
+  if (section.key !== 'items') return section.lines
+  const unchanged = isReissue && section.lines.includes(dataPrefix + 'Ни один предмет не изменился.')
+  const inventory = /^Данные игры · (Новые предметы|Измененное оружие и доспехи|Измененные расходуемые и прочие предметы): (?!.*(?:→|%|теперь|было|[.!?]$|\d(?![\d\p{L}]))).+$/iu
+  const counts = new Map()
+  for (const line of section.lines) {
+    const match = inventory.exec(line)
+    if (match) counts.set(match[1], (counts.get(match[1]) ?? 0) + 1)
+  }
+  if (!counts.size || !unchanged && [...counts.values()].reduce((a, b) => a + b, 0) < 10) return section.lines
+  const notes = section.lines.filter(line => !inventory.test(line) &&
+    !(unchanged && /^Данные игры · Ещё у \d+ предмет(?:а|ов) изменилась только цена продажи\.$/u.test(line)))
+  if (!unchanged) {
+    const labels = [...counts].map(([name, count]) => name.toLowerCase() + ' — ' + count)
+    notes.push(dataPrefix + 'В списке ForeverChanges: ' + labels.join(', ') + '. Полный перечень — по ссылке на сборку.')
+  }
+  return notes
+}
+
 function readableSections(article, status, entryTitle) {
   const sections = combineSingleChange(article.sections)
   const isReissue = sections.some(section => section.key === 'general' && section.lines.some(line => clientReissue.test(line)))
   return sections.flatMap(section => {
-    const lines = section.lines.flatMap(line => {
+    const lines = itemNotes(section, isReissue).flatMap(line => {
       line = localizedNote(line)
       if (section.key === 'general') {
         if (tryCalculator.test(line)) {
@@ -651,9 +673,13 @@ function readableSections(article, status, entryTitle) {
         }
         const reissue = clientReissue.exec(line)
         if (reissue) {
-          const build = entryTitle.endsWith(' ' + reissue[1]) ? 'В клиент' : 'В клиент от ' + reissue[1]
-          return [build + ' перенесли ' + reissue[2] + '. Новых правок талантов, заклинаний классов, расовых способностей и предметов нет.' +
-            reissue[3] + ' Заметок Blizzard нет.']
+          const detail = reissue[2]
+            .replace(/^часть недавних серверных хотфиксов, например /u, 'уже действующие изменения, в том числе ')
+            .replace(/^хотфиксы сервера с (\d+) по (\d+ \p{L}+), например изменения классов, /u,
+              'правки классов за $1–$2. Среди них — изменения способностей ')
+            .replace('«Канал здоровья» и камни здоровья', '«Канал здоровья» и камней здоровья')
+          const date = entryTitle.endsWith(' ' + reissue[1]) ? '' : ' от ' + reissue[1]
+          return ['В клиент' + date + ' перенесли ' + detail + '. Новых правок баланса нет.' + reissue[3]]
         }
         const build = buildLead.exec(line)
         if (build) {

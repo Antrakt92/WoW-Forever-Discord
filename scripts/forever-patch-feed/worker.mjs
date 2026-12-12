@@ -669,7 +669,8 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
       coolingDown++
     } else {
       eligible.push({ record, mayUseSnapshot: !state?.ids.length, retryFromSnapshot: state?.retryFromSnapshot,
-        wasComplete: Boolean(state?.hash), owner: patchDestination(destination, bot, state, entry.date) })
+        wasComplete: Boolean(state?.hash), existingParts: state?.ids.length ?? 0,
+        owner: patchDestination(destination, bot, state, entry.date) })
     }
   }
   if (coolingDown) {
@@ -710,7 +711,7 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
   let updates = 0
   let archiveBudgetError
   const issues = mainError ? [mainError.message] : []
-  for (const { record, mayUseSnapshot, retryFromSnapshot, wasComplete, owner } of [...mainRecords, ...archivedRecords]) {
+  for (const { record, mayUseSnapshot, retryFromSnapshot, wasComplete, existingParts, owner } of [...mainRecords, ...archivedRecords]) {
     if (signals.unavailableSender === owner.hookId) continue
     const { entry } = record
     const key = 'inbox:' + entry.guid
@@ -780,15 +781,23 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
           article.sections.flatMap(section => section.lines).join('\n'),
           [...withAbilities.abilities, ...(article.items ?? [])]))
         : undefined
+      const renderCompact = () => formatPatch(entry, withAbilities, COMPACT_MESSAGE_BYTES, showSpellIcons, emojis)
+      const payloads = compact ? renderCompact() : formatPatch(entry, withAbilities, Infinity, showSpellIcons, emojis)
+      // Discord cannot insert continuations into history. Check both layouts before
+      // editing part one, including the fallback used after a rejected large edit.
+      const archiveEdit = existingParts && (wasComplete || record.editorialSourceHash) &&
+        (entry.date < editorialSince || now - entry.date >= 86400_000)
+      if (archiveEdit && (payloads.length > existingParts || (!compact && renderCompact().length > existingParts))) {
+        console.warn('Keeping existing archive post to avoid detached continuations', { guid: entry.guid })
+        continue
+      }
       try {
-        const payloads = formatPatch(entry, withAbilities, compact ? COMPACT_MESSAGE_BYTES : Infinity, showSpellIcons, emojis)
         if (await publish(record, article, payloads, store, webhook, owner, legacy, fetcher)) updates++
       } catch (error) {
         if (compact || !(error instanceof DiscordError) ||
             (error.status !== 413 && !(error instanceof LargeDiscordEditError))) throw error
         await store.put(compactKey, true)
-        const payloads = formatPatch(entry, withAbilities, COMPACT_MESSAGE_BYTES, showSpellIcons, emojis)
-        if (await publish(record, article, payloads, store, webhook, owner, legacy, fetcher)) updates++
+        if (await publish(record, article, renderCompact(), store, webhook, owner, legacy, fetcher)) updates++
       }
       await indexPatch(store, env, entry, withAbilities)
       if (!useSnapshot && env.BLIZZARD_PUBLISH_SINCE) await recordOfficialCoverage(store, entry, article)
