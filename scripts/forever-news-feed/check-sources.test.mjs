@@ -44,6 +44,11 @@ test('rejects a Wowhead feed containing only future news', async t => {
   await assert.rejects(run(t, { stories: news.replace(date, future) }), /Invalid Wowhead RSS item/)
 })
 
+test('rejects an untranslated paragraph even when both headings are Russian', async t => {
+  const page = () => article.replace('Обновили сияние.', 'Damage has been doubled.')
+  await assert.rejects(run(t, { page }), /Russian translation/)
+})
+
 test('rejects oversized Wowhead RSS before parsing', async t => {
   await assert.rejects(run(t, { stories: news + ' '.repeat(512 * 1024) }), /Wowhead RSS exceeds size limit/)
 })

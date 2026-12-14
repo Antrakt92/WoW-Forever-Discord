@@ -9,9 +9,10 @@ import { destinationVerified, discordBot, messageAuthor, publicationEndpoints } 
 import { articleIndex, extractArticle, FEED, formatPatch, isPatchGuid, NOTES, readArticle, readFeed, SITE } from './format.mjs'
 import { clearPending, PENDING_ALERT, reportHealth, reportNewsHealth, savePending } from './alerts.mjs'
 import { isOfficialGuid, mechanicsCovered, officialPostKey, readOfficialHotfixes } from './official.mjs'
+import { russianArticle } from './russian.mjs'
 
 const RECHECK_AGE = 14 * 24 * 60 * 60 * 1000
-const FORMAT_VERSION = 9
+const FORMAT_VERSION = 10
 const DELIVERY_RETRY_VERSION = 7
 const REQUEST_TIMEOUT = 20_000
 const MAX_REQUESTS = 40
@@ -750,12 +751,6 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
         throw new PatchSourceError(sourceError?.message ?? 'Patch entry missing from the site')
       }
       if (useSnapshot && sourceError) issues.push(`${entry.guid}: ${sourceError.message}`)
-      if (!useSnapshot && record.failures) {
-        delete record.failures
-        delete record.retryAt
-        delete record.failureVersion
-        await store.put(key, record)
-      }
       const historical = wasComplete && entry.date < editorialSince
       let editorialSourceHash
       // Remember the current source for existing posts without editing solely for layout changes.
@@ -771,6 +766,14 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
           await indexPatch(store, env, entry, article)
           continue
         }
+      }
+      article = await russianArticle(entry, article, fingerprint)
+      if (!article) throw new PatchSourceError('Waiting for Russian translation')
+      if (!useSnapshot && record.failures) {
+        delete record.failures
+        delete record.retryAt
+        delete record.failureVersion
+        await store.put(key, record)
       }
       const compactKey = 'compact:' + entry.guid
       const compact = await store.get(compactKey)

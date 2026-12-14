@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { russianArticle } from './forever-patch-feed/russian.mjs'
 import { sourceItems } from './forever-news-feed/worker.mjs'
 import { FEED, SITE, NOTES, readFeed, articleIndex, extractArticle, readArticle, formatPatch } from './forever-patch-feed/format.mjs'
 import { sourceReader, MAX_RSS_BYTES, MAX_SOURCE_PAGE_BYTES } from './forever-patch-feed/worker.mjs'
@@ -27,7 +29,10 @@ for (let page = 1; remaining.size && page <= 24; page++) {
   for (const entry of remaining) {
     if (!index.has(entry.anchor)) continue
     const story = readArticle(extractArticle(html, index.get(entry.anchor)))
-    const cards = formatPatch(entry, story, Infinity, true)
+    const translated = await russianArticle(entry, story,
+      lines => createHash('sha256').update(JSON.stringify(lines)).digest('hex'))
+    assert.ok(translated, 'Waiting for Russian translation: ' + entry.guid)
+    const cards = formatPatch(entry, translated, Infinity, true)
     assert.ok(cards.length, entry.guid)
     for (const { embeds, allowed_mentions, flags } of cards) {
       assert.deepEqual(allowed_mentions.parse, [])

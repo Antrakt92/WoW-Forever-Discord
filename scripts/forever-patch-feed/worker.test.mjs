@@ -143,6 +143,34 @@ function harness() {
   }
 }
 
+test('English notes under Russian headings wait for translation on sends and edits', async () => {
+  const worker = harness()
+  worker.setPage(article('Blizzard: “Damage has been increased by 10%.”'))
+  await assert.rejects(worker.sync(), /Russian translation/)
+  assert.equal(worker.calls.length, 0)
+  worker.setPage(article('Anara Chillwind: урон от Lunar Mark снижен на 4%.'))
+  await worker.sync()
+  worker.setPage(article('Правка босса. Health has been reduced.'))
+  await assert.rejects(worker.sync(), /Russian translation/)
+  assert.deepEqual(worker.calls.map(call => call.method), ['POST'])
+  worker.setPage(article('Запас здоровья босса снижен.'))
+  await worker.sync()
+  assert.deepEqual(worker.calls.map(call => call.method), ['POST', 'PATCH'])
+})
+
+test('a reviewed translation is tied to the exact section and never reused for a revised value', async () => {
+  const worker = harness()
+  const id = 'hotfix-2026-12-14'
+  worker.setFeed(item(id))
+  const text = 'Every changed item, before and now: the Items list of the December 14 client.'
+  worker.setPage(entry(id, '<p>' + text + '</p>'))
+  await worker.sync()
+  assert.match(JSON.stringify(worker.calls[0].body), /Изменения рейдовой добычи за 14 декабря/)
+  worker.setPage(entry(id, '<p>' + text.replace('14', '15') + '</p>'))
+  await assert.rejects(worker.sync(), /Russian translation/)
+  assert.equal(worker.calls.length, 1)
+})
+
 test('the ability emoji cutover decorates new cards without rewriting existing messages', async () => {
   const worker = harness()
   const nextAnchor = 'hotfix-2026-12-02'
