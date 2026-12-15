@@ -710,6 +710,8 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
   const mainRecords = eligible.filter(({ record }) => mainIndex?.has(record.entry.anchor))
   const archivedRecords = eligible.filter(({ record }) => !mainIndex?.has(record.entry.anchor))
   let updates = 0
+  let editedParts = 0
+  let editDeferred = false
   let archiveBudgetError
   const issues = mainError ? [mainError.message] : []
   for (const { record, mayUseSnapshot, retryFromSnapshot, wasComplete, existingParts, owner } of [...mainRecords, ...archivedRecords]) {
@@ -794,6 +796,16 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
         console.warn('Keeping existing archive post to avoid detached continuations', { guid: entry.guid })
         continue
       }
+      // Discord can throttle edits of older messages (30046). Reserve a whole
+      // batch for a long rewrite. Never prevent the first patch from progressing.
+      const oldParts = now - entry.date >= 3_600_000 ? existingParts : 0
+      if (oldParts && editedParts && editedParts + oldParts > 3 &&
+          (await store.get('patch:' + entry.guid))?.hash !== await fingerprint(payloads)) {
+        editDeferred = signals.deferred = true
+        console.log('Deferring patch edits to the next cycle', { guid: entry.guid, existingParts })
+        continue
+      }
+      const before = updates
       try {
         if (await publish(record, article, payloads, store, webhook, owner, legacy, fetcher)) updates++
       } catch (error) {
@@ -802,6 +814,7 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
         await store.put(compactKey, true)
         if (await publish(record, article, renderCompact(), store, webhook, owner, legacy, fetcher)) updates++
       }
+      if (updates > before) editedParts += oldParts
       await indexPatch(store, env, entry, withAbilities)
       if (!useSnapshot && env.BLIZZARD_PUBLISH_SINCE) await recordOfficialCoverage(store, entry, article)
       if (editorialSourceHash && (await store.get('patch:' + entry.guid))?.hash) {
@@ -837,7 +850,7 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
   }
   if (issues.length) throw new Error(issues.join('\n'))
   // Failed recovery can skip an owner's edits without raising a local delivery error.
-  if (!archiveBudgetError && !signals.unavailableSender) {
+  if (!archiveBudgetError && !signals.unavailableSender && !editDeferred) {
     await store.put('source', { etag: archivedRecords.length ? null : page.headers.get('etag'), feedHash })
   }
   return updates

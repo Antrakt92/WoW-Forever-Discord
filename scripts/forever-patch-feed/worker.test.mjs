@@ -1484,6 +1484,25 @@ test('changed source markup sends nothing and can recover on the next run', asyn
   assert.equal(await worker.sync(), 1)
 })
 
+test('batch edits defer a multipart rewrite as a unit and resume with the same ETag', async () => {
+  const worker = harness()
+  worker.setFeed(item() + item('b') + item('a'))
+  const page = word => entry('a', '<p>' + word + ' предмет.</p>') + entry('b', '<p>' + word + ' талант.</p>') +
+    article((word + ' эффект. ' + 'Эффект действует на 25% дольше. '.repeat(20)).repeat(14))
+  worker.setPage(page('Старый'))
+  assert.equal(await worker.sync(), 3)
+  const count = worker.calls.length
+  assert.ok(count >= 4)
+  const later = week + 7200_000
+  worker.setPage(page('Новый'))
+  assert.equal(await worker.sync({}, later), 2)
+  assert.equal(worker.calls.length, count + 2)
+  assert.equal(await worker.sync({}, later + 900_000), 1)
+  assert.equal(worker.calls.length, 2 * count)
+  assert.ok(worker.calls.slice(count).every(call => call.method === 'PATCH'))
+  assert.equal(await worker.sync({}, later + 1800_000), 0)
+})
+
 test('a source rollback still repairs a partly edited multi-message patch', async () => {
   const worker = harness()
   const long = line => Array.from({ length: 14 }, () => line + 'Эффект действует на 25% дольше. '.repeat(20)).join('')
