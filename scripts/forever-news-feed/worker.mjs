@@ -4,7 +4,7 @@ import { inspectDraft } from './cloud-editor.mjs'
 import { skillChanges } from './tuning.mjs'
 import { sourceBrief } from './source-brief.mjs'
 import { patchHint } from '../forever-spell-icons/patch-hint.mjs'
-import { briefInstructions, reviewedBrief, recipeTerms } from './brief.mjs'
+import { briefInstructions, coversHotfix, reviewedArchive, reviewedBrief, recipeTerms } from './brief.mjs'
 import { cleanProse, supportedProse, distinctProse } from './editorial.mjs'
 import { newsStatus } from '../forever-spell-icons/status.mjs'
 import { newsSettings } from '../forever-spell-icons/publisher.mjs'
@@ -618,7 +618,9 @@ async function draftArticle(ai, { title, context, body, abilities }, review = fa
     if (!description && !points.length) throw new TranslationQualityError('Missing Russian news digest')
     const highlights = distinctProse([...(rollout ? [rollout] : []), ...facts.map(fact => fact.text), ...points], [headline, description])
     return { translation: { title: headline, ...(description && { description }), highlights },
-      needsReview: lostSizes || !validHeadline || !verifiedLead && balanceRejected || [lead, ...rawPoints].some(line => repeatedWord.test(line)) }
+      needsReview: lostSizes || !validHeadline || !verifiedLead && balanceRejected ||
+        !coversHotfix(body, [headline, description, ...highlights].join('\n')) ||
+        [lead, ...rawPoints].some(line => repeatedWord.test(line)) }
   }
   const [headline, summary, ...extra] = context ? response.split(/\r?\n/) : [response]
   if (!safeTranslation(headline) || !supported(headline)) throw new TranslationQualityError('Invalid Russian headline')
@@ -970,7 +972,7 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
       }
       if (!handled) await refreshPublishedNews(storage, env, state, sourceById, {
         now: currentTime(), fetcher, sourceHash, getAbilities,
-        translate: compose,
+        translate: compose, review: reviewedArchive,
       })
     } catch { console.warn('Published news update deferred') }
   }

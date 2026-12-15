@@ -1,3 +1,20 @@
+const classes = new Map(Object.entries({
+  Priest: 'жрец', Shaman: 'шаман', Mage: 'маг(?:а|и|ов|ам|у|ом|ами|ах|е)?(?![а-яё])',
+  Warlock: 'чернокниж', Hunter: 'охотник', Druid: 'друид', Rogue: 'разбойник', Paladin: 'паладин', Warrior: 'воин',
+}))
+
+export function coversHotfix(body, text) {
+  const section = body.match(/^Classes\n([\s\S]*?)(?=^(?:Dungeons and Raids|Items|Enemies|Quests|PvP|Player versus Player)$|(?![\s\S]))/m)
+  for (const heading of section?.[1].split('\n') ?? []) {
+    if (classes.has(heading) && !new RegExp('(?<![а-яё])(?:' + classes.get(heading) + ')', 'iu').test(text)) return false
+  }
+  for (const [, rate] of body.matchAll(/^All non-encounter enemies[’']? health reduced by (\d+(?:\.\d+)?)%\./gm)) {
+    if (!text.split(/[.!?\n]/).some(line => /тр[еэ]ш|обычн|вне бо|небосс/iu.test(line) &&
+      /здоров|хп/iu.test(line) && new RegExp('(?<![\\d,])' + rate.replace('.', ',') + '\\s*%').test(line))) return false
+  }
+  return true
+}
+
 // Route by the source, never by the generated title. Preserve qualifiers for unannounced changes.
 const formats = [
   [/\b(?:maintenance|downtime)\b/i, 'Lead with affected regions, date and hours with original time zones. Separate extensions from scheduled downtime.'],
@@ -11,7 +28,8 @@ const formats = [
 export function briefInstructions(title) {
   return (formats.find(([pattern]) => pattern.test(title))?.[1] ??
     'Give the concrete announcement, who it affects and what is still unknown only when it matters.') +
-    ' For planned or datamined content preserve uncertainty. For fixes state what now works. ' +
+    ' Cover every class heading in hotfixes. Separate trash health from boss changes. Quote discounts as old and new rates, never relative growth. Avoid relative dates. ' +
+    'For planned or datamined content preserve uncertainty. For fixes state what now works. ' +
     'Write like a guildmate. Name the actual change in the headline. Do not repeat the headline in the lead. ' +
     'No commentary about sources disagreeing, reasoning, conclusions, section labels or rhetorical questions. ' +
     'Use one line per useful point and stop when the reader has the facts. Aim for 450–850 characters for most stories. ' +
@@ -107,6 +125,41 @@ function structuredBrief(body) {
 // These specific revisions omit context, merge old and new tooltips or mix speculation
 // with announcements. Never apply the reviewed digest to a changed headline or body.
 const archive = new Map([
+  ['384248', ['24ead12bfdaefd1a61ae3b0784b459822a6caf4a99c596114c394503c6a5e381',
+    'В Обители и на Вершине Хиджала ослабили противников. Усилили три класса лекарей и воинов',
+    'По официальным правкам за 15 декабря у обычных противников вне боёв с боссами в обоих рейдах на 15% меньше здоровья. У самих боссов ослабили отдельные способности.',
+    'Обитель. У Хладового «Сталагмитовый сдвиг» наносит на 10% меньше урона и по одной цели, и по площади. У Кхалит первый удар «Разрушительной гнили» стал слабее на 10%, периодический урон — на 15%.',
+    'Урон «Кольца пламени» снижен на 9%, периодический урон «Переполняющей мощи» — на 10%.',
+    'Вершина Хиджала. Урон «Ауры возмездия» снижен на 15%. Периодический урон «Микоза» снижен на 33%, «Кипящего крика» — на 20%. У Fragmented Soul на 20% меньше здоровья.',
+    'У Anara Chillwind «Лунная метка» задевает 4 цели вместо 5 и наносит на 10% меньше урона. Урон «Лунной бомбардировки» снижен на 15%. У Дикого Короля духи потеряли 25% здоровья, периодический урон «Дремоты» снижен на 15%.',
+    'Жрец. С «Оберегом души» скидка на ману для «Слова силы: Щит» выросла с 15% до 60%. Базовое исцеление «Исповеди» удвоили.',
+    'Жрец. «Придание сил» действует и на цель, и на самого жреца. Теперь оно усиливает и щит.',
+    'Шаман. «Быстрина» срабатывает сразу и восстанавливается за 8 сек. вместо 12. Каждый такт получает 20% силы заклинаний вместо 10%. Бонус к «Цепному исцелению» вырос с 25% до 50%.',
+    'Шаман. «Тотем прилива маны» возвращает на 25% больше маны. На максимальном ранге «Чистота» ускоряет «Волну исцеления» и «Цепное исцеление» на 0,5 сек., а «Приливная концентрация» экономит 10% маны вместо 5%.',
+    'Паладин. Базовое исцеление «Шока небес» удвоили. «Клятва Света» не требует маны. На максимальном уровне она даёт до 600 к «Шоку небес» и до 350 к «Вспышке Света».',
+    'Паладин. «Прилив Света» ускоряет «Свет небес» на секунду все 15 сек. «Свечение» возвращает 70% базовой стоимости вместо 50%. «Дозор Света» требует на 20% меньше маны.',
+    'Воин. «Пробивающий удар» даёт 15 ярости вместо расхода 15, восстанавливается за 15 сек. вместо 20 и бьёт сильнее по целям со щитом от физического урона. «Смертельный удар» наносит 150% урона оружия вместо 100%.',
+    'Воин. После входящего крита «Исступление» срабатывает всегда и на последнем ранге даёт 25% физического урона на 12 сек. Слабый эффект может заменить его только в последние 3 сек. Для максимальной «Железной воли» хватит 3 очков вместо 5.',
+    'Если уже сдали The Wild King Must Die, заберите новую награду у Rix Xizzix в Пиратской Бухте.',
+  ]],
+  ['384242', ['ab618769287a1ea4cad115cb047c23c25950b27de56c6d8c645490b8b0c49f02',
+    'В Barrow Deeps нашли аксессуар, с которым можно убегать спиной вперёд почти со скоростью маунта',
+    'Аксессуар повышает скорость атак и произнесения заклинаний на 1,5%. При использовании он на 12 секунд ускоряет движение задом наперёд. Перезарядка — 5 минут.',
+    'По оценке Wowhead, с эффектом можно пятиться со скоростью около 192% от обычного бега вперёд. Пригодится, чтобы быстро отойти, оставаясь лицом к боссу.',
+    'Среди добычи финальных боссов есть и новый идол для друидов в облике кошки. Для лучшего варианта из гайда Wowhead требуется наложение чар.',
+  ]],
+  ['384243', ['8995f815a27d49705ae9ee9c3b0bef4da2ba142adbf65e432970edf09f2ae51d',
+    'После недельного сброса хилерам стало легче на Вершине Хиджала и в Обители',
+    'На Вершине Хиджала бойцы ближнего боя получают на 15% меньше урона от «Ауры возмездия». У Дикого Короля периодический урон «Дремоты» снизили на 15%. Council of Thorns правки не затронули.',
+    'В Обители у огненного тотема Старейшины Чащекогтя «Кольцо пламени» наносит на 9% меньше урона. Это поможет группам, которые сначала убивают другой тотем.',
+    'На Broodweaver Arrax по-прежнему важно снимать яды. Это первые наблюдения Wowhead. Точные цифры по боссам — в официальной сводке за 15 декабря.',
+  ]],
+  ['384232', ['85846505a6de5952bcb8df8fe54b8217af982427eeaad994b3d8c714e195be8d',
+    'Blizzard планирует повысить уровень эпической PvP-экипировки до 68–70',
+    'Эпические нагрудники и поножи получат 70-й уровень предмета, остальные части брони и оружие за 14-й ранг — 68-й.',
+    'У оружия за 14-й ранг часть характеристик перераспределят в пользу выносливости.',
+    'Точной даты пока нет. Blizzard обещала подтвердить изменения в списке хотфиксов.',
+  ]],
   ['384207', ['adacd369cae133e260a0c96eaec5d49703db3644a4b9475315fbca0e7af8fbe1',
     'На следующей неделе усилят паладинов, жрецов, шаманов и воинов',
     'Blizzard планирует внести правки во время еженедельных техработ. Когда они вступят в силу, об этом сообщат в списке хотфиксов.',
@@ -191,10 +244,16 @@ const reviewed = new Map([
   ['384196', 'add66517e106b848b0791f78c84ffb42fe37c8ea0ed01b2feff0442405250a82'],
   ['384200', '07a06d30bf95837925c931d959786eb0da63e56b0508a68192484ce08b7f4c65'],
 ])
-export async function reviewedBrief({ id, title, body }) {
+export async function reviewedArchive(item) {
+  if (archive.has(item.id)) return matchedBrief(item)
+}
+
+export async function reviewedBrief(item) {
+  if (item.body) return structuredBrief(item.body) ?? matchedBrief(item)
+}
+
+async function matchedBrief({ id, title, body }) {
   if (!body) return
-  const structured = structuredBrief(body)
-  if (structured) return structured
   if (!archive.has(id) && !reviewed.has(id)) return
   const bytes = new TextEncoder().encode(JSON.stringify([title, body]))
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))

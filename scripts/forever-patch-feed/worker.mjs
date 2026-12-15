@@ -12,7 +12,7 @@ import { isOfficialGuid, mechanicsCovered, officialPostKey, readOfficialHotfixes
 import { russianArticle } from './russian.mjs'
 
 const RECHECK_AGE = 14 * 24 * 60 * 60 * 1000
-const FORMAT_VERSION = 10
+const FORMAT_VERSION = 11
 const DELIVERY_RETRY_VERSION = 7
 const REQUEST_TIMEOUT = 20_000
 const MAX_REQUESTS = 40

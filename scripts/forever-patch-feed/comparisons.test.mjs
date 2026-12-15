@@ -3,6 +3,11 @@ import test from 'node:test'
 import { comparisonLine, comparisonTags, spellRanks } from './comparisons.mjs'
 
 const render = (text, key = 'mage') => comparisonLine(text, value => value, key)
+test('mana discounts compare percentage points, not relative discounts', () => {
+  const line = render('Скидка «Оберега души» на ману для «Слова силы: Щит» увеличена до 60% (было 15%).')
+  assert.ok(line.includes('15% → **60%** (+45 п. п.)'))
+  assert.doesNotMatch(line, /300%/)
+})
 const ranks = 'Данные игры · Лед: Ледяная преграда: Поглощает больше урона на рангах 1–3: ' +
   '591 ед. вместо 493 на 1-м ранге, 740 вместо 617 на 2-м и 838 вместо 762 на 3-м. ' +
   '4-й ранг по-прежнему поглощает 901 ед., а бонус к урону от магии льда по-прежнему 15%, плюс 5%, пока держится щит.'

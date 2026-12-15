@@ -2,6 +2,15 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { newsCard, publishNews, refreshPublishedNews, reviseNewsCard } from './discord.mjs'
 import { runNewsCycle } from './worker.mjs'
+import { coversHotfix } from './brief.mjs'
+
+test('check the final hotfix text for missing classes and raid health scope', () => {
+  const body = 'Classes\nPriest\nShaman\nDungeons and Raids\nAll non-encounter enemies’ health reduced by 15%.'
+  const summary = 'Жрец и шаман получили усиления. У треша на 15% меньше здоровья.'
+  assert.ok(coversHotfix(body, summary))
+  for (const word of ['шаман', 'треша', '15%']) assert.equal(coversHotfix(body, summary.replace(word, 'боссов')), false)
+  assert.ok(coversHotfix('Guide\nShaman', 'Гайд'))
+})
 import { application, guild, newsChannel, patchChannel, publishRequest } from '../forever-spell-icons/publisher.mjs'
 
 const now = Date.parse('2026-01-03T00:00:00Z')
@@ -58,6 +67,15 @@ async function fixture(useBot = false, initial = article, catalog) {
 }
 
 const late = now + 15 * 60_000
+test('reviewed copy repairs a current receipt once even when the RSS hash is unchanged', async () => {
+  const { run, log, state } = await fixture(true)
+  const options = { sourceHash: async () => 'first', review: async () => revised }
+  await run(options)
+  await run(options)
+  assert.deepEqual(log.writes.map(w => w.method), ['POST', 'PATCH'])
+  assert.equal(state.published[0].title, revised.title)
+  assert.equal(log.ai, 0)
+})
 const retry = late + 5 * 60_000
 const hotfix = { title: 'WoW: Forever Hotfixes for January 2nd', date: article.date }
 const direct = 'https://us.forums.blizzard.com/en/wow/t/official/300/3'

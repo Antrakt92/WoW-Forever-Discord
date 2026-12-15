@@ -38,7 +38,7 @@ function scaled(value) {
   return BigInt(whole + fraction.padEnd(4, '0'))
 }
 
-function comparison(before, after, unit, effect, rank) {
+function comparison(before, after, unit, effect, rank, points = false) {
   const base = scaled(before)
   const change = scaled(after) - base
   const tag = !change || !effect ? '' : (change > 0n) === (effect > 0) ? 'buff' : 'nerf'
@@ -47,7 +47,11 @@ function comparison(before, after, unit, effect, rank) {
   const amounts = (rank ? 'Ранг ' + rank + ' — ' : '') +
     before.replace('.', ',') + pctUnit + ' → **' + after.replace('.', ',') + pctUnit + '**'
   let delta = ''
-  if (base && change) {
+  if (points && change) {
+    const digits = String(change < 0n ? -change : change).padStart(5, '0')
+    const deltaPoints = (digits.slice(0, -4) + ',' + digits.slice(-4)).replace(/,?0+$/, '')
+    delta = ' (' + (change > 0n ? '+' : '−') + deltaPoints + ' п. п.)'
+  } else if (base && change) {
     const absolute = change < 0n ? -change : change
     const hundredths = (10000n * absolute + base / 2n) / base
     const digits = String(hundredths).padStart(3, '0')
@@ -175,7 +179,8 @@ function parse(line, key) {
   const secondUnit = otherUnit ?? insteadUnit
   if (secondUnit && canonical(firstUnit) !== canonical(secondUnit)) return
   const [before, after] = direct ? [first, second] : [second, first]
-  const row = comparison(before, after, canonical(firstUnit), direction(head + qualifier, key))
+  const points = firstUnit === '%' && /скидк|возвращает|экономи[яю]|снижение стоимости/iu.test(head)
+  const row = comparison(before, after, canonical(firstUnit), direction(head + qualifier, key), undefined, points)
   return { head: head.replace(/ до$/iu, ':'), rows: [row], tail: qualifier + tail }
 }
 

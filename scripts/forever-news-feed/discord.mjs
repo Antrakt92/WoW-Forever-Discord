@@ -597,10 +597,10 @@ export async function reviseNewsCard(storage, env, state, article, updated,
   return true
 }
 
-// Recheck at most one recent story on an idle cycle. The source must still contain the
+// Recheck at most one generated story on an idle cycle. The source must still contain the
 // full body. Feed expiry, conflicting copies and a formatter deployment are not revisions.
 export async function refreshPublishedNews(storage, env, state, sourceById,
-  { now, fetcher, sourceHash, getAbilities, translate }) {
+  { now, fetcher, sourceHash, getAbilities, translate, review }) {
   const delivery = await storage.get('discord-news')
   if (!delivery || delivery.channel !== env.DISCORD_CHANNEL_ID || delivery.retryAt > now ||
       Object.keys(delivery.queue ?? {}).length) return
@@ -612,6 +612,7 @@ export async function refreshPublishedNews(storage, env, state, sourceById,
   }
   const cutoff = Date.parse(env.DISCORD_PUBLISH_SINCE)
   const excluded = new Set((env.DISCORD_EXISTING_IDS ?? '').split(',').map(id => id.trim()))
+  let repaired = 0
   for (const article of state.published) {
     const receipt = delivery.receipts[article.id]
     const item = sourceById.get(article.id)
@@ -622,6 +623,18 @@ export async function refreshPublishedNews(storage, env, state, sourceById,
         !editSender(env, delivery, receipt.senderId, now)) continue
     const hash = await sourceHash(item)
     if (hash === article.sourceHash) {
+      // Only a digest matched to the exact source revision can supersede live copy.
+      // Re-read the ledger in reviseNewsCard and stop on any uncertain write.
+      if (review && !delivery.newsEdit?.iconsOnly) {
+        const copy = await review(item)
+        if (copy && (article.title !== copy.title || article.description !== copy.description ||
+            JSON.stringify(article.highlights ?? []) !== JSON.stringify(copy.highlights ?? []))) {
+          if (!await reviseNewsCard(storage, env, state, article, { ...article, ...copy }, { now, fetcher })) return
+          if (++repaired >= 3 || delivery.newsEdit) return true
+          continue
+        }
+      }
+      if (repaired) continue
       const retry = receipt.iconRetry
       if (delivery.newsEdit?.iconsOnly || retry && !delivery.newsEdit && now >= retry.after) {
         if (!delivery.newsEdit) {
@@ -656,6 +669,7 @@ export async function refreshPublishedNews(storage, env, state, sourceById,
       }
       continue
     }
+    if (repaired) continue
     const candidate = delivery.newsEdit?.sourceHash === hash ? delivery.newsEdit.article : undefined
     let updated = candidate && { ...candidate, patchHint: patchHint(item, candidate.abilities), sourceBlizzardLinks: item.sourceBlizzardLinks }
     if (!updated) {

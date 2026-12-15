@@ -203,10 +203,13 @@ export function readFeed(xml, { onIssue, onQuarantine } = {}) {
     }
     const date = Date.parse(dates[0])
     const anchor = link.hash.slice(1)
+    const suffix = title?.match(/, обновление ([2-9]|[1-9]\d{1,4})$/u)
+    const update = /^hotfix-\d{4}-\d{2}-\d{2}$/.test(anchor) && suffix &&
+      guid === 'foreverchanges-' + anchor + '-' + suffix[1] ? Number(suffix[1]) : 0
     if (link.origin !== SITE || link.username || link.password ||
         !/^\/ru\/patch-notes(?:\/page\/(?:[2-9]|[1-9]\d+))?$/.test(link.pathname) || link.search ||
         !isPatchGuid(guid) || markdownUrl(link.href).length > 2000 ||
-        guid !== 'foreverchanges-' + anchor ||
+        (!update && guid !== 'foreverchanges-' + anchor) ||
         !title || !Number.isFinite(date)) {
       quarantine([guid], 'invalid-item')
       continue
@@ -218,9 +221,20 @@ export function readFeed(xml, { onIssue, onQuarantine } = {}) {
       }
       continue
     }
-    entries.set(guid, { guid, title, link: link.href, anchor, date })
+    entries.set(guid, { guid, title, link: link.href, anchor, date, ...(update && { update }) })
   }
   if (!ordinal) throw new Error('ForeverChanges RSS is empty or changed format')
+  // The page contains one cumulative article. Validate raw IDs before folding revisions.
+  // Keep the original timestamp for cutovers and change the feed hash on a new update.
+  const updates = [...entries.values()].filter(e => e.update).sort((a, b) => b.update - a.update)
+  for (const row of updates) {
+    entries.delete(row.guid)
+    const guid = 'foreverchanges-' + row.anchor
+    if (quarantined.has(guid)) continue
+    const base = entries.get(guid)
+    if (!base) entries.set(guid, { ...row, guid, title: row.title.replace(/, обновление \d+$/u, '') })
+    else if (!base.update) base.update = row.update
+  }
   if (!entries.size) throw new Error('Unexpected ForeverChanges RSS item: no usable entries')
   return [...entries.values()].reverse().sort((a, b) => a.date - b.date)
 }

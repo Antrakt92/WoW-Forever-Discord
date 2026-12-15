@@ -171,6 +171,22 @@ test('a reviewed translation is tied to the exact section and never reused for a
   assert.equal(worker.calls.length, 1)
 })
 
+test('a regional release note keeps the EU exception and drops the talent calculator prompt only for the reviewed revision', async () => {
+  const worker = harness()
+  const id = 'hotfix-2026-12-15'
+  worker.setFeed(item(id))
+  const prompt = 'Попробуй эти изменения в деревьях талантов: Паладин, Жрец, Шаман, Воин.'
+  worker.setPage(entry(id, '<p>Пока только в американских мирах, в европейских еще нет. ' + prompt + '</p>'))
+  await worker.sync()
+  const body = JSON.stringify(worker.calls[0].body)
+  assert.match(body, /В Европе их ещё не включили/)
+  assert.doesNotMatch(body, /Попробуй/)
+  worker.setPage(entry(id, '<p>Изменения вступили в силу в Европе.</p>'))
+  await worker.sync()
+  assert.equal(worker.calls[1].method, 'PATCH')
+  assert.match(JSON.stringify(worker.calls[1].body), /вступили в силу в Европе/)
+})
+
 test('the ability emoji cutover decorates new cards without rewriting existing messages', async () => {
   const worker = harness()
   const nextAnchor = 'hotfix-2026-12-02'

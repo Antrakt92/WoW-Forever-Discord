@@ -78,6 +78,19 @@ test('a compact message boundary cannot split a custom ability emoji', () => {
   assert.ok(messages.every(message => Buffer.byteLength(JSON.stringify(message)) <= 6500))
 })
 
+test('numbered updates refresh one hotfix without changing its original date or receipt key', () => {
+  const row = (n, label = n) => `<item><title>${entry.title}${label ? ', обновление ' + label : ''}</title>
+    <link>${entry.link}</link><pubDate>${n ? date.replace('12:', '15:') : date}</pubDate>
+    <guid>foreverchanges-${anchor}${n ? '-' + n : ''}</guid></item>`
+  const feed = text => readFeed('<rss><channel>' + text + '</channel></rss>', { onIssue: () => assert.fail('invalid entry') })
+  for (const order of [row(3) + row(2) + row(), row() + row(2) + row(3)]) {
+    assert.deepEqual(feed(order), [{ ...entry, anchor, guid: 'foreverchanges-' + anchor, date: Date.parse(date), update: 3 }])
+  }
+  assert.equal(feed(row(2))[0].guid, 'foreverchanges-' + anchor)
+  assert.throws(() => feed(row(3, 2)), /invalid entry/)
+  assert.throws(() => feed(row(2).replace(', обновление 2', '')), /invalid entry/)
+})
+
 test('reads RSS comments, CDATA and XML entities without fabricating entries', () => {
   const xml = `<rss><channel><!-- <item>ignored</item> -->
     <item xmlns:extra="https://example.test">
