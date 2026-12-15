@@ -1,4 +1,7 @@
 import { retainsDetails } from './coverage.mjs'
+import { renderStory, safeHeadline, safeTranslation, repeatedWord } from './story.mjs'
+import { editStory, editPatch } from './desk.mjs'
+import { replayBatch } from './replay.mjs'
 import { newsAI } from './sol.mjs'
 import { inspectDraft } from './cloud-editor.mjs'
 import { skillChanges } from './tuning.mjs'
@@ -313,19 +316,6 @@ export async function sourceItems(transport, now, options) {
     await reader.cancel().catch(() => {})
     throw error
   }
-}
-
-function safeHeadline(title, limit = 240) {
-  return typeof title === 'string' && title.length <= limit &&
-    (title.match(/[А-Яа-яЁё]/g)?.length ?? 0) >= 6 &&
-    !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\uFFFE\uFFFF<>]|https?:|@everyone|@here|\]\(|\x60/iu.test(title)
-}
-
-const repeatedWord = /(?<!\p{L})(\p{Script=Cyrillic}{4,})\s+\1(?!\p{L})/iu
-
-function safeTranslation(title, limit = 240) {
-  return safeHeadline(title, limit) && !repeatedWord.test(title) && !/[\p{Co}\uFFFD]/u.test(title) &&
-    !title.match(/\p{L}+/gu)?.some(word => /\p{Script=Cyrillic}/u.test(word) && /\p{Script=Latin}/u.test(word))
 }
 
 const MONTHS_RU = {
@@ -678,7 +668,10 @@ export async function translateWithReview(ai, item, reserve, cloudEditor = false
 }
 
 export async function refresh(storage, ai, startAt, transport = fetch, now = Date.now(), clock = Date.now,
-  { discordPublishSince, discordExistingIds, getAbilities, editPublished, cloudEditor = false, solFirst = false } = {}) {
+  { discordPublishSince, discordExistingIds, getAbilities, editPublished, cloudEditor = false, solFirst = false,
+    editorialSince, writer = editStory } = {}) {
+  const cutover = editorialSince ? Date.parse(editorialSince) : Infinity
+  if (editorialSince && (!Number.isFinite(cutover) || !solFirst || !cloudEditor)) throw new Error('Invalid news editor settings')
   const started = clock()
   const currentTime = () => now + Math.max(0, clock() - started)
   const cutoff = Date.parse(startAt)
@@ -879,6 +872,21 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
   }
   // Both new posts and source edits must pass the same editorial policy.
   const compose = async item => {
+    if (item.date >= cutover) {
+      if (attempted + 2 > MAX_PER_CHECK || state.day === utcDay(currentTime()) && state.attempts + 2 > MAX_PER_DAY) return
+      const weekly = weeklySections(item.title, item.body)
+      const input = weekly ? { ...item, body: weekly, title: 'WoW Weekly — WoW: Forever', context: undefined } : item
+      const render = digest => renderStory(item, digest)
+      try {
+        const digest = await writer({ ai, item: input, render, reserve, transport })
+        render(digest)
+        const { title, description, highlights = [] } = digest
+        return { translation: { title, description, highlights } }
+      } catch (error) {
+        const hold = error?.code === 'HOLD'
+        return { error: new TranslationQualityError(hold ? 'Editor held story' : 'Editor unavailable'), hold }
+      }
+    }
     if (!solFirst) {
       const direct = await directBrief(item)
       if (direct) return { translation: direct }
@@ -943,7 +951,7 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
     } catch (error) {
       state.lastTranslationFailed = true
       const failures = (item.failures ?? 0) + 1
-      const delay = RETRY_DELAY * 2 ** Math.min(failures - 1, 6)
+      const delay = reviewed.hold && failures >= 3 ? 24 * 60 * 60_000 : RETRY_DELAY * 2 ** Math.min(failures - 1, 6)
       const retry = { ...item, failures, retryAt: currentTime() + delay }
       state.queue = [...state.queue.filter(entry => entry.id !== item.id), retry]
       console.warn('Wowhead headline translation failed', { id: item.id, reason: error.message })
@@ -958,7 +966,7 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
       let handled = false
       for (const article of state.published) {
         const input = sourceById.get(article.id)
-        if (!['384196', '384200'].includes(article.id) || !input || article.date !== input.date || !eligibleForDiscord?.(input) ||
+        if (article.date >= cutover || !['384196', '384200'].includes(article.id) || !input || article.date !== input.date || !eligibleForDiscord?.(input) ||
             !confirmed[article.id] || confirmed[article.id].cardHash || confirmed[article.id].editRetry > now) continue
         const direct = await reviewedBrief(input)
         if (!direct || article.title === direct.title) continue
@@ -972,7 +980,7 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
       }
       if (!handled) await refreshPublishedNews(storage, env, state, sourceById, {
         now: currentTime(), fetcher, sourceHash, getAbilities,
-        translate: compose, review: reviewedArchive,
+        translate: compose, review: item => item.date < cutover ? reviewedArchive(item) : undefined,
       })
     } catch { console.warn('Published news update deferred') }
   }
@@ -1028,6 +1036,7 @@ export async function runNewsCycle(storage, env, transport = fetch, now = Date.n
   const cycle = await refresh(storage, newsAI(env, storage, transport, clock), env.PUBLISH_SINCE, transport, now, clock, {
     cloudEditor: env.AI_EDITOR === 'true',
     solFirst: env.NEWS_AI_PROVIDER === 'sol',
+    editorialSince: env.EDITORIAL_V2_SINCE,
     discordPublishSince: env.DISCORD_PUBLISH_SINCE,
     discordExistingIds: env.DISCORD_EXISTING_IDS,
     editPublished: !publisherError && env.DISCORD_PUBLISH_SINCE ? { env, transport } : undefined,
@@ -1064,7 +1073,9 @@ export async function runNewsCycle(storage, env, transport = fetch, now = Date.n
     await correctPublishedCard(storage, env, saved, transport).catch(() => console.warn('News correction deferred'))
   }
   if (delivery) {
-    const blocked = delivery.uncertain > 0 || (saved && holdHealth(activeHolds(saved), now).overdue) ||
+    const receipts = (await storage.get('discord-news'))?.receipts ?? {}
+    const blocked = delivery.uncertain > 0 || Object.values(receipts).some(r =>
+      r.reviewFailure?.count >= 3 && r.reviewFailure.until > now) || (saved && holdHealth(activeHolds(saved), now).overdue) ||
       saved?.queue?.some(item => item.failures >= 3 && now - item.firstSeenAt >= 30 * 60_000)
     await syncNewsIndex(env, storage, saved?.published ?? [], blocked).catch(() => console.warn('News index unavailable'))
   }
@@ -1078,6 +1089,19 @@ export class NewsStore {
   }
 
   async fetch(request) {
+    if (isEditorialRequest(request)) {
+      const { env, storage } = this
+      if (env.NEWS_AI_PROVIDER !== 'sol' || env.AI_EDITOR !== 'true') return new Response(null, { status: 503 })
+      const edit = new URL(request.url).pathname === '/patch' ? editPatch : replayBatch
+      try {
+        const input = await request.json()
+        return Response.json(await edit({ ai: newsAI(env, storage), input, storage }))
+      } catch (error) {
+        if (error?.code === 'PROGRESS') return new Response(null, { status: 202 })
+        return error?.code === 'HOLD' ? Response.json({ error: 'HOLD' }, { status: 422 }) :
+          Response.json({ error: 'unavailable' }, { status: 503 })
+      }
+    }
     if (request.method === 'POST' && new URL(request.url).pathname === '/refresh') {
       this.running ??= runNewsCycle(this.storage, this.env)
         .finally(() => { this.running = null })
@@ -1135,6 +1159,7 @@ export class NewsStore {
     headers['x-feed-ai-attempts'] = String(state?.day === utcDay(now) ? state.attempts ?? 0 : 0)
     headers['x-feed-ai-limit'] = String(MAX_PER_DAY)
     headers['x-feed-ai-policy'] = this.env.NEWS_AI_PROVIDER === 'sol' ? 'sol-first' : 'source-first'
+    if (this.env.EDITORIAL_V2_SINCE) headers['x-feed-editorial-since'] = this.env.EDITORIAL_V2_SINCE
     headers['x-feed-ai-editor'] = this.env.AI_EDITOR === 'true' ? 'enabled' : 'off'
     let issue
     if (staleSource) issue = 'source-stale'
@@ -1154,6 +1179,23 @@ export class NewsStore {
 }
 
 const store = env => env.NEWS.get(env.NEWS.idFromName('forever-news-ru'))
+
+const isEditorialRequest = request => request.method === 'POST' && ['/patch', '/replay'].includes(new URL(request.url).pathname)
+
+export async function editorialRequest(request, env) {
+  if (!isEditorialRequest(request)) return new Response(null, { status: 404 })
+  if (!request.body) return new Response(null, { status: 400 })
+  const chunks = []
+  let bytes = 0
+  for await (const chunk of request.body) {
+    bytes += chunk.byteLength
+    if (bytes > 200_000) return new Response(null, { status: 413 })
+    chunks.push(chunk)
+  }
+  return store(env).fetch('https://news.internal' + new URL(request.url).pathname, {
+    method: 'POST', body: new Blob(chunks, { type: 'application/json' }),
+  })
+}
 
 export default {
   async fetch(request, env) {

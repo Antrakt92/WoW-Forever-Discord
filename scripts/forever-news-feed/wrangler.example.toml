@@ -1,5 +1,5 @@
 name = "example-forever-news"
-main = "worker.mjs"
+main = "entry.mjs"
 compatibility_date = "2026-10-01"
 workers_dev = false
 preview_urls = false
@@ -11,6 +11,8 @@ enabled = true
 crons = []
 
 [vars]
+# EDITORIAL_V2_SINCE = "2099-01-01T00:00:00Z"
+# NEWS_AI_PROVIDER = "sol"
 AI_EDITOR = "true"
 GUILD_CATALOG = "true"
 DISCORD_WEBHOOK_FALLBACK = "false"

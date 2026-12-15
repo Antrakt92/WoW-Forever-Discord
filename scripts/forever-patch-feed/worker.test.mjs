@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { articleIndex, extractArticle, FEED, formatPatch, NOTES, readArticle, readFeed, SITE } from './format.mjs'
 import { sync, syncWithAlerts } from './worker.mjs'
+import { editPatch, checkedCards, checkText } from './patch-editor.mjs'
 
 const webhook = 'https://discord.com/api/v10/webhooks/123456789/local-test'
 const webhookId = '123456789'
@@ -1938,4 +1939,157 @@ test('a Discord cooldown cannot mark the catalog as successfully synchronized', 
   const config = { DISCORD_GUILD_ID: '900000000000000001', DISCORD_CHANNEL_ID: '900000000000000005', GUILD_CATALOG: 'true' }
   assert.equal(await worker.monitored(config), 0)
   assert.equal(worker.data.has('guild:sync'), false)
+})
+const editorConfig = run => ({
+  EDITORIAL_V2_SINCE: day,
+  NEWS_EDITOR: { fetch: async (url, options) => {
+    assert.equal(url, 'https://editor.internal/patch')
+    assert.equal(options.method, 'POST')
+    return run(JSON.parse(options.body))
+  } },
+})
+
+test('Sol patch revisions preserve card identity, numbers and class layout and skip unchanged articles', async () => {
+  const worker = harness()
+  let calls = 0
+  const config = editorConfig(({ sections }) => {
+    calls++
+    const mage = sections.find(s => s.key === 'mage')
+    assert.equal(mage.icon, undefined)
+    mage.lines = mage.lines.map(s => s.replace('Эффект действует', 'Заклинание действует'))
+    return Response.json({ sections })
+  })
+  assert.equal(await worker.sync(config), 1)
+  assert.match(worker.calls[0].body.embeds.find(e => e.author?.name === 'Маг').description, /Заклинание действует на 25% дольше/)
+  assert.equal(worker.data.get('inbox:' + guid).article, undefined)
+  worker.setPage(article())
+  assert.equal(await worker.sync(config), 0)
+  assert.equal(calls, 1)
+  worker.setPage(article('Эффект действует на 30% дольше.'))
+  assert.equal(await worker.sync(config), 1)
+  assert.deepEqual(worker.calls.map(c => c.method), ['POST', 'PATCH'])
+  assert.match(JSON.stringify(worker.calls[1].body), /30%/)
+  assert.equal(calls, 2)
+  // Rolling the editor back must not turn a verified post into the raw source.
+  worker.setPage(article('Эффект действует на 30% дольше.'))
+  assert.equal(await worker.sync(), 0)
+})
+
+test('the editor never publishes a bad number, stops after three rejections and accepts a new revision', async () => {
+  const worker = harness()
+  let calls = 0
+  const config = editorConfig(({ sections }) => {
+    calls++
+    return Response.json({ sections: JSON.parse(JSON.stringify(sections).replace('25%', '28%')) })
+  })
+  for (let n = 0; n < 4; n++) {
+    await assert.rejects(worker.monitored(config, week + n * 900000), /editor/i)
+  }
+  assert.equal(calls, 3)
+  assert.equal(worker.alertCalls.length, 1)
+  assert.equal(worker.calls.length, 0)
+  worker.setPage(article('Эффект действует на 40% дольше.'))
+  assert.equal(await worker.sync(config, week + 3600000), 1)
+})
+
+test('editor outage recovers, and a Discord retry uses the approved snapshot without another model call', async () => {
+  const worker = harness()
+  let calls = 0
+  const config = editorConfig(({ sections }) => ++calls === 1 ? new Response(null, { status: 503 }) : Response.json({ sections }))
+  await assert.rejects(worker.sync(config), /editor/i)
+  worker.onPost(() => new Response(null, { status: 429 }))
+  await assert.rejects(worker.sync(config), /HTTP 429/)
+  worker.onPost(body => message('123', body))
+  assert.equal(await worker.sync(config), 1)
+  assert.equal(calls, 2)
+})
+
+test('the patch editor leaves pre-cutover posts alone and fails closed if the service is missing', async () => {
+  const worker = harness()
+  assert.equal(await worker.sync({ EDITORIAL_V2_SINCE: new Date(week).toISOString() }), 1)
+  const pending = harness()
+  await assert.rejects(pending.sync({ EDITORIAL_V2_SINCE: day }), /editor/i)
+  assert.equal(pending.calls.length, 0)
+})
+test('editor compares values in order, preserves provenance, and refuses swapped ranks or foreign copy', async () => {
+  const ordinal = 'Уровень 68, 70 или 72 (было 65).'
+  assert.equal(checkText('До 68-го, 70-го или 72-го уровня предмета (было 65).', ordinal), ordinal)
+  assert.throws(() => checkText('Урон 20% (было 15%).', 'Урон 20% → 15%.'), /rejected/)
+  const stack = 'В стопке до 10 штук (было 8).'
+  assert.equal(checkText('В стопке до 10 (было 8).', stack), stack)
+  assert.throws(() => checkText('В стопке до 8 (было 10).', stack), /rejected/)
+  const itemLevel = 'У карт 65-й уровень предмета вместо 66-го.'
+  assert.equal(checkText('Карты 65-го уровня предмета вместо 66-го.', itemLevel), itemLevel)
+  assert.throws(() => checkText('Карты 66-го уровня предмета вместо 65-го.', itemLevel), /rejected/)
+  const tier = 'У 10 предметов Т1 изменились характеристики.'
+  assert.equal(checkText('Комплект T1: изменились характеристики 10 предметов.', tier), tier)
+  assert.throws(() => checkText('Комплект T2: изменились характеристики 10 предметов.', tier), /rejected/)
+  const cooldown = 'Заряд восстанавливается за 8 сек. вместо 12. Лечение на 50% сильнее вместо 25%.'
+  const ranked = 'На 1-м ранге исцеляет на 260 ед. (было 134 ед.).'
+  assert.equal(checkText('Исцеляет на 260 ед. на 1-м ранге (было 134).', ranked), ranked)
+  assert.throws(() => checkText('Исцеляет на 260 ед. на 2-м ранге (было 134).', ranked), /rejected/)
+  const range = 'На 1-м ранге от 264 до 284 ед. (было от 132 до 142).'
+  assert.equal(checkText('От 264 до 284 ед. на 1-м ранге (было от 132 до 142).', range), range)
+  assert.throws(() => checkText('От 264 до 284 ед. на 1-м ранге (было от 132 до 142).',
+    range.replace('142', '145')), /rejected/)
+  const perSecond = 'Лечение питомца на 25 ед. здоровья в секунду вместо 20.'
+  assert.equal(checkText('Лечение питомца на 25 вместо 20.', perSecond), perSecond)
+  assert.equal(checkText('Заряд 8 секунд (было 12). Лечение на 50% вместо 25%.', cooldown), cooldown)
+  assert.throws(() => checkText('Лечение на 50% сильнее вместо 25%.', 'Лечение с 50% до 25%.'), /rejected/)
+  assert.throws(() => checkText('Два противника.', '2 противников.'), /rejected/)
+  const section = { key: 'mage', title: 'Маг', icon: 'icon', lines: ['Данные игры · Урон 20% (было 15%).'] }
+  const rewrite = (line, key = 'mage') => editPatch({ fetch: () => Response.json({
+    sections: [{ key, title: 'Маг', lines: [line], icon: 'other' }],
+  }) }, { title: 'Хотфикс' }, { sections: [section] })
+  const { sections } = await rewrite('Урон 15% → 20%.')
+  assert.equal(sections[0].icon, 'icon')
+  assert.deepEqual(sections[0].lines, ['Данные игры · Урон 15% → 20%.'])
+  await assert.rejects(rewrite('Урон 20% → 15%.'), /rejected/)
+  await assert.rejects(rewrite('Урон 15% → 20%.', 'warrior'), /rejected/)
+  await assert.rejects(rewrite('Урон increased from 15% to 20%.'), /rejected/)
+  await assert.rejects(rewrite('Урон 15% → 20%. @everyone'), /rejected/)
+  await assert.rejects(rewrite('Урон 15% → 20%. 請'), /rejected/)
+  assert.throws(() => checkedCards([{ embeds: [{ description: 'Маг: undefined' }] }]), /rejected/)
+  assert.throws(() => checkedCards([{ embeds: Array(2).fill({ description: 'я'.repeat(3100) }) }]), /rejected/)
+})
+
+test('temporary editor outages back off without permanently rejecting the source', async () => {
+  const worker = harness()
+  let calls = 0
+  const config = editorConfig(({ sections }) => ++calls <= 3 ? new Response(null, { status: 503 }) : Response.json({ sections }))
+  for (let n = 0; n < 4; n++) await assert.rejects(worker.sync(config, week + n * 900000), /editor/i)
+  assert.equal(calls, 3)
+  assert.equal(await worker.sync(config, week + 6 * 900000), 1)
+  assert.equal(calls, 4)
+})
+test('a continuation resumes on unchanged pages without triggering a false outage alert', async () => {
+  const worker = harness()
+  let calls = 0
+  const config = editorConfig(({ sections }) => ++calls < 4 ? new Response(null, { status: 202 }) : Response.json({ sections }))
+  for (let n = 0; n < 3; n++) {
+    await worker.monitored(config, week + n * 900000)
+    assert.equal(worker.calls.length, 0)
+    assert.equal(worker.alertCalls.length, 0)
+  }
+  assert.equal(await worker.sync(config, week + 2700000), 1)
+  assert.equal(calls, 4)
+})
+
+test('old confirmed articles migrate to Sol on changed source only, including a rollback', async () => {
+  const worker = harness()
+  let calls = 0
+  const config = { ...editorConfig(({ sections }) => {
+    calls++
+    return Response.json({ sections })
+  }), EDITORIAL_V2_SINCE: new Date(week).toISOString() }
+  assert.equal(await worker.sync(), 1)
+  assert.equal(await worker.sync(config), 0)
+  assert.equal(calls, 0)
+  worker.setPage(article('Эффект действует на 35% дольше.'))
+  assert.equal(await worker.sync(config), 1)
+  assert.equal(calls, 1)
+  worker.setPage(article())
+  assert.equal(await worker.sync(config), 1)
+  assert.equal(calls, 2)
+  assert.deepEqual(worker.calls.map(c => c.method), ['POST', 'PATCH', 'PATCH'])
 })

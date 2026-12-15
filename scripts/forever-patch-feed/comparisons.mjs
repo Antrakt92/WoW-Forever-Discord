@@ -20,10 +20,14 @@ function canonical(unit) {
   return unit
 }
 
+export function isDiscount(text) {
+  return /скидк|возвращает|экономи[яю]|снижение стоимости|(?:снижает|сокращает|уменьшает) (?:расход|затраты|стоимость)|снижение расхода маны/iu.test(text)
+}
+
 function direction(text, key) {
   if (key && !player.has(key)) return 0
   if (/Оникси|босс|противник|получа|получ[её]н|входящ|по вам|урон по |угроз|исступлен|не измен|по-прежнему|не более|не менее|штраф|снижени[ея] урона/iu.test(text)) return 0
-  if (/время восстановления|кулдаун|(?:^| )КД(?: |$)|стоимость|затраты маны/iu.test(text)) {
+  if (/время восстановления|восстанавливается за|перезаряжается за|перезарядк|кулдаун|(?:^| )КД(?: |$)|стоимость|затраты маны/iu.test(text)) {
     if (/сокращает|уменьшает|снижает|увеличивает|бонус/iu.test(text)) return 0
     return -1
   }
@@ -179,7 +183,7 @@ function parse(line, key) {
   const secondUnit = otherUnit ?? insteadUnit
   if (secondUnit && canonical(firstUnit) !== canonical(secondUnit)) return
   const [before, after] = direct ? [first, second] : [second, first]
-  const points = firstUnit === '%' && /скидк|возвращает|экономи[яю]|снижение стоимости/iu.test(head)
+  const points = firstUnit === '%' && isDiscount(head)
   const row = comparison(before, after, canonical(firstUnit), direction(head + qualifier, key), undefined, points)
   return { head: head.replace(/ до$/iu, ':'), rows: [row], tail: qualifier + tail }
 }

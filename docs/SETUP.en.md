@@ -71,3 +71,11 @@ A successful patch sync schedules a subscription check when DMs are active. Each
 If Discord may have accepted a post, check the channel before retrying. Follow the [news delivery guide](../scripts/forever-news-feed/README.md) or [patch recovery guide in Russian](../scripts/forever-patch-feed/README.md). Pause a feed by restoring an empty cron list and redeploying that Worker. Preserve state and receipts.
 
 To pause DMs as well, set `DISCORD_DMS_ENABLED = "false"` and redeploy the private service. Pending alarms can otherwise continue for up to 30 minutes after the last successful patch sync.
+
+## Optional two-pass review for both feeds
+
+Keep schedules off during setup. Deploy the private patch service first without the editor binding. Deploy news using `entry.mjs`, then bind the patch service to its named `NewsEditor` entrypoint as `NEWS_EDITOR`. Use the actual news service name. Keep the public default entrypoint for RSS only. The example templates leave paid review disabled.
+
+With a funded API key in the news Worker secret `OPENAI_API_KEY`, set `NEWS_AI_PROVIDER = "sol"` and `AI_EDITOR = "true"` there. Set `EDITORIAL_V2_SINCE` in both production vars to the same future UTC timestamp. Check each deployment and the news RSS header `X-Feed-Editorial-Since` before enabling schedules. Both feeds share one local rolling allowance of USD 5 across 32 UTC dates. This estimate does not cap the API account. An exhausted allowance delays delivery.
+
+For eligible articles a second call sees the rendered draft and source. Unverified drafts stay pending. Changed news within the edit window can update the original message. Existing patches establish a baseline on first scan. Subsequent changes use the same receipt. Large patches may take several polls. Private replay never delivers messages but model calls consume budget. For rollback restore the previous patch deployment first, then news, preserving both stores.

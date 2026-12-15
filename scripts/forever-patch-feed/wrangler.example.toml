@@ -14,6 +14,7 @@ crons = []
 required = ["DISCORD_WEBHOOK", "DISCORD_ALERT_WEBHOOK", "DISCORD_BOT_TOKEN"]
 
 [vars]
+# EDITORIAL_V2_SINCE = "2099-01-01T00:00:00Z"
 GUILD_CATALOG = "true"
 DISCORD_WEBHOOK_FALLBACK = "false"
 DISCORD_NEWS_HEALTH = "false"
@@ -50,6 +51,11 @@ class_name = "SpellEmojis"
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["SpellEmojis"]
+
+# [[services]]
+# binding = "NEWS_EDITOR"
+# service = "example-forever-news"
+# entrypoint = "NewsEditor"
 
 [env.preview.vars]
 GUILD_CATALOG = "false"

@@ -55,3 +55,11 @@ Workers AI remains the default. To use GPT-6.2 Sol for both writing and checking
 When `NEWS_AI_PROVIDER = "sol"`, the policy header reads `sol-first`. Sol drafts and reviews both new stories and changed source text before a verified summary can be selected. A provider failure, rejected draft, or loss of key figures, classes or named abilities allows a fallback only if a source rule or a reviewed summary matches the current article. Without a verified alternative, the story stays pending for retry. A policy change alone never triggers a repost.
 
 The news store reserves an estimated upper bound before each request and reconciles it using token counts. The local allowance is $5 per store across 32 UTC dates at the configured prices. Unconfirmed calls retain their reservations. This is not an account spending limit. Check [model prices](https://developers.openai.com/api/docs/models/gpt-6.2-sol) before enabling the provider. No Discord credentials are included in model input.
+
+## Optional two-pass review for both feeds
+
+Keep schedules off during setup. Deploy the private patch service first without the editor binding. Deploy news using `entry.mjs`, then bind the patch service to its named `NewsEditor` entrypoint as `NEWS_EDITOR`. Use the actual news service name. Keep the public default entrypoint for RSS only. The example templates leave paid review disabled.
+
+With a funded API key in the news Worker secret `OPENAI_API_KEY`, set `NEWS_AI_PROVIDER = "sol"` and `AI_EDITOR = "true"` there. Set `EDITORIAL_V2_SINCE` in both production vars to the same future UTC timestamp. Check each deployment and the news RSS header `X-Feed-Editorial-Since` before enabling schedules. Both feeds share one local rolling allowance of USD 5 across 32 UTC dates. This estimate does not cap the API account. An exhausted allowance delays delivery.
+
+For eligible articles a second call sees the rendered draft and source. Unverified drafts stay pending. Changed news within the edit window can update the original message. Existing patches establish a baseline on first scan. Subsequent changes use the same receipt. Large patches may take several polls. Private replay never delivers messages but model calls consume budget. For rollback restore the previous patch deployment first, then news, preserving both stores.

@@ -8,6 +8,12 @@ test('mana discounts compare percentage points, not relative discounts', () => {
   assert.ok(line.includes('15% → **60%** (+45 п. п.)'))
   assert.doesNotMatch(line, /300%/)
 })
+test('the rendered shaman cooldown and priest mana reduction use the right interpretation', () => {
+  const discount = render('«Оберег души» снижает расход маны на «Слово силы: Щит» на 60% вместо 15%.', 'priest')
+  assert.ok(discount.includes('15% → **60%** (+45 п. п.)'))
+  const line = render('Исцеление. «Быстрина» восстанавливается за 8 сек. вместо 12.', 'shaman')
+  assert.match(line, /🟢 12 →/)
+})
 const ranks = 'Данные игры · Лед: Ледяная преграда: Поглощает больше урона на рангах 1–3: ' +
   '591 ед. вместо 493 на 1-м ранге, 740 вместо 617 на 2-м и 838 вместо 762 на 3-м. ' +
   '4-й ранг по-прежнему поглощает 901 ед., а бонус к урону от магии льда по-прежнему 15%, плюс 5%, пока держится щит.'

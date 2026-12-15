@@ -4,10 +4,16 @@ import { localizedNote } from './localize.mjs'
 // reviewed copy if the upstream editor changes the mechanics.
 const reviewed = new Map([
   ['foreverchanges-hotfix-2026-12-15', {
-    general: {
+    general: [{
+      hash: 'fa6a5a7aa787a7b737c74929239bffe7e854a24abaac0778d352110a424fb489',
+      lines: [
+        'На момент публикации изменения действовали в Америке. В Европе их ещё не включили.',
+        'В данных игры нашли 19 новых эпических предметов для Обители уровня 70–75. Среди них Inverted Stopwatch, Sonya’s Darkened Glaive и Locket of Forbidden Love. С каких боссов они падают, пока неизвестно.',
+      ],
+    }, {
       hash: '20cc5dcf20939447af009d57710f5c5e750810dab1e21e59ba3eb1fc6ae2aa8b',
       lines: ['На момент публикации изменения действовали в Америке. В Европе их ещё не включили.'],
-    },
+    }],
     classes: {
       hash: '1de1e7c6606cc0b01eb90143521d0581e6fc3974e745ce05b328382b848aea32',
       lines: [

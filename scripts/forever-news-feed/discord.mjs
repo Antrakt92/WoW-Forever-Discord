@@ -573,6 +573,7 @@ export async function reviseNewsCard(storage, env, state, article, updated,
   }
   delete delivery.newsEdit
   delete receipt.editRetry
+  delete receipt.reviewFailure
   delete receipt.linkCheck
   if (iconRetry) receipt.iconRetry = iconRetry
   else delete receipt.iconRetry
@@ -622,6 +623,10 @@ export async function refreshPublishedNews(storage, env, state, sourceById,
         delivery.newsEdit && delivery.newsEdit.id !== article.id ||
         !editSender(env, delivery, receipt.senderId, now)) continue
     const hash = await sourceHash(item)
+    if (receipt.reviewFailure && receipt.reviewFailure.hash !== hash) {
+      delete receipt.reviewFailure
+      await storage.put('discord-news', delivery)
+    }
     if (hash === article.sourceHash) {
       // Only a digest matched to the exact source revision can supersede live copy.
       // Re-read the ledger in reviseNewsCard and stop on any uncertain write.
@@ -685,7 +690,9 @@ export async function refreshPublishedNews(storage, env, state, sourceById,
       const reviewed = await translate({ ...item, abilities })
       if (!reviewed) return
       if (reviewed.error || reviewed.needsReview || !reviewed.translation?.description) {
-        receipt.editRetry = now + ONE_HOUR
+        const failures = (receipt.reviewFailure?.count ?? 0) + 1
+        receipt.reviewFailure = { hash, count: failures, until: item.date + 48 * ONE_HOUR }
+        receipt.editRetry = now + (failures >= 3 ? 24 : 1) * ONE_HOUR
         await storage.put('discord-news', delivery)
         return
       }

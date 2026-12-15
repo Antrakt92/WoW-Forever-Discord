@@ -4,6 +4,13 @@ const DAY = 86_400_000
 const KEY = 'sol-cost-v1'
 const MODEL = 'gpt-6.2-sol'
 
+export async function availableBudget(storage, now = Date.now()) {
+  const day = Math.floor(now / DAY)
+  const spent = Object.entries(await storage.get(KEY) ?? {}).reduce((sum, [k, v]) =>
+    Number(k) > day - 32 ? sum + v : sum, 0)
+  return Math.max(0, LIMIT - spent)
+}
+
 // Keep today and the previous 31 UTC dates, covering any monthly billing cycle.
 // The one NewsStore serializes cycles. Use a transaction even across restarts.
 async function charge(storage, day, delta) {
@@ -72,18 +79,19 @@ function newsInput(messages, review) {
 
 export function newsAI(env, storage, transport = fetch, clock = Date.now) {
   if (env.NEWS_AI_PROVIDER === undefined || env.NEWS_AI_PROVIDER === 'cloudflare') return env.AI
-  return { async run(_model, { messages, max_tokens, review = false }) {
+  return { async run(_model, { messages, max_tokens, review = false, desk }) {
     const key = env.OPENAI_API_KEY?.trim()
     if (env.NEWS_AI_PROVIDER !== 'sol' || !key || env.AI_EDITOR !== 'true') throw new Error('Invalid Sol settings')
     if (messages.length !== 2) throw new Error('Invalid Sol input')
     const body = JSON.stringify({
-      model: MODEL, store: false, input: newsInput(messages, review), text: { format: requestFormat(review) },
+      model: MODEL, store: false, input: desk ? messages : newsInput(messages, review),
+      text: { format: desk ? deskFormat(desk, review) : requestFormat(review) },
       reasoning: { effort: 'low' },
       max_output_tokens: max_tokens + 1600,
     })
     // Bound text tokens by UTF-8 bytes plus protocol overhead for two messages.
     const bytes = new TextEncoder().encode(body).length
-    if (bytes > 64000 || ![200, 900].includes(max_tokens)) throw new Error('Invalid Sol input')
+    if (bytes > 64000 || !(desk ? [1800, 4800] : [200, 900]).includes(max_tokens)) throw new Error('Invalid Sol input')
     const maxInput = bytes + 1024
     const maxOutput = max_tokens + 1600
     const reserved = 5 * maxInput + 10 * maxOutput
@@ -92,7 +100,7 @@ export function newsAI(env, storage, transport = fetch, clock = Date.now) {
     let result
     try {
       const response = await transport('https://api.openai.com/v1/responses', {
-        method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(30000),
+        method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(desk === 'patch' ? 90000 : 30000),
         headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' }, body,
       })
       if (!response.ok) throw new Error()
@@ -113,6 +121,17 @@ export function newsAI(env, storage, transport = fetch, clock = Date.now) {
         part?.type !== 'output_text' || typeof part.text !== 'string' || !part.text.trim()) {
       throw new Error('Invalid Sol reply')
     }
-    return { response: unpack(part.text, review) }
+    return desk ? JSON.parse(part.text) : { response: unpack(part.text, review) }
   } }
+}
+
+export function deskFormat(kind, review) {
+  const string = { type: 'string' }
+  const list = { type: 'array', items: string }
+  const properties = {
+    ...(review && { verdict: { type: 'string', enum: ['OK', 'EDIT', 'HOLD'] } }),
+    ...(kind === 'news' ? { title: string, description: string, highlights: list } : { lines: list }),
+  }
+  return { type: 'json_schema', name: kind + (review ? '_editor' : '_author'), strict: true,
+    schema: { type: 'object', additionalProperties: false, properties, required: Object.keys(properties) } }
 }

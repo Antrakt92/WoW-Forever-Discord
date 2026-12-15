@@ -10,6 +10,7 @@ import { articleIndex, extractArticle, FEED, formatPatch, isPatchGuid, NOTES, re
 import { clearPending, PENDING_ALERT, reportHealth, reportNewsHealth, savePending } from './alerts.mjs'
 import { isOfficialGuid, mechanicsCovered, officialPostKey, readOfficialHotfixes } from './official.mjs'
 import { russianArticle } from './russian.mjs'
+import { editPatch, checkedCards, EditorialHold } from './patch-editor.mjs'
 
 const RECHECK_AGE = 14 * 24 * 60 * 60 * 1000
 const FORMAT_VERSION = 11
@@ -351,7 +352,13 @@ async function publish(record, article, payloads, store, webhook, destination, l
   state.hookId = destination.hookId
   state.partHashes ??= []
   const hash = await fingerprint(payloads)
-  if (state.hash === hash) return false
+  if (state.hash === hash) {
+    if (article.editorHash && article.editorHash !== state.editorHash) {
+      state.editorHash = article.editorHash
+      await saveDeliveryResult(store, key, state, record)
+    }
+    return false
+  }
   // Only keep the text while a confirmed delivery is still outstanding.
   await saveSnapshot(store, record, article)
   if (state.hash) {
@@ -444,6 +451,8 @@ async function publish(record, article, payloads, store, webhook, destination, l
     await store.put(key, state)
   }
   state.hash = hash
+  if (article.editorHash) state.editorHash = article.editorHash
+  else delete state.editorHash
   await saveDeliveryResult(store, key, state, record)
   return true
 }
@@ -512,6 +521,8 @@ async function inbox(env, store, cutoff, now, fetcher, readSource) {
       entry, firstSeen: prior?.firstSeen ?? now, rank: prior?.rank ?? rank,
       ...(prior?.abilityIcons && { abilityIcons: prior.abilityIcons }),
       ...(prior?.editorialSourceHash && { editorialSourceHash: prior.editorialSourceHash }),
+      ...(prior?.editor && { editor: prior.editor }),
+      ...(prior?.baseline && { baseline: prior.baseline }),
       archivePage: sameLocation ? prior.archivePage : undefined,
       archiveNext: sameLocation ? prior.archiveNext : undefined,
       ...(patch?.pending && prior?.article ? { article: prior.article } : {}),
@@ -529,7 +540,8 @@ async function inbox(env, store, cutoff, now, fetcher, readSource) {
     if (belowCutover || (state?.hash && expired)) {
       await store.delete(key)
       records.delete(key)
-    } else if (hasSnapshot && (state?.hash || record.quarantined)) {
+    } else if (hasSnapshot && (state?.hash && (!record.article?.editorHash ||
+        state.editorHash === record.article.editorHash) || record.quarantined)) {
       clearSnapshot(record)
       await store.put(key, record)
     } else {
@@ -671,6 +683,7 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
     } else {
       eligible.push({ record, mayUseSnapshot: !state?.ids.length, retryFromSnapshot: state?.retryFromSnapshot,
         wasComplete: Boolean(state?.hash), existingParts: state?.ids.length ?? 0,
+        approved: state?.hash && state.editorHash,
         owner: patchDestination(destination, bot, state, entry.date) })
     }
   }
@@ -683,10 +696,12 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
   })
   if (!eligible.length) return 0
   const editorialSince = env.PATCH_EDITORIAL_SINCE ? Date.parse(env.PATCH_EDITORIAL_SINCE) : 0
+  const editorSince = env.EDITORIAL_V2_SINCE ? Date.parse(env.EDITORIAL_V2_SINCE) : Infinity
+  if (Number.isNaN(editorSince)) throw new Error('Invalid EDITORIAL_V2_SINCE')
   if (!Number.isFinite(editorialSince)) throw new Error('Invalid PATCH_EDITORIAL_SINCE')
   const spellIconsSince = env.PATCH_SPELL_ICONS_SINCE ? Date.parse(env.PATCH_SPELL_ICONS_SINCE) : Infinity
   if (Number.isNaN(spellIconsSince)) throw new Error('Invalid PATCH_SPELL_ICONS_SINCE')
-  const feedHash = await fingerprint([FORMAT_VERSION, editorialSince, spellIconsSince, destination.hookId, bot?.id, bot?.from,
+  const feedHash = await fingerprint([FORMAT_VERSION, editorialSince, editorSince, now >= editorSince, spellIconsSince, destination.hookId, bot?.id, bot?.from,
     eligible.map(({ record }) => record.entry)])
   const previous = await store.get('source')
   const headers = previous?.feedHash === feedHash && previous.etag
@@ -714,7 +729,7 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
   let editDeferred = false
   let archiveBudgetError
   const issues = mainError ? [mainError.message] : []
-  for (const { record, mayUseSnapshot, retryFromSnapshot, wasComplete, existingParts, owner } of [...mainRecords, ...archivedRecords]) {
+  for (const { record, mayUseSnapshot, retryFromSnapshot, wasComplete, existingParts, owner, approved } of [...mainRecords, ...archivedRecords]) {
     if (signals.unavailableSender === owner.hookId) continue
     const { entry } = record
     const key = 'inbox:' + entry.guid
@@ -769,7 +784,56 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
           continue
         }
       }
-      article = await russianArticle(entry, article, fingerprint)
+      // Moving to /page/2 or receiving a numbered RSS update is not a text change.
+      // Preserve approved prose across a rollback while the original is unchanged.
+      const active = now >= editorSince
+      const digest = (active || approved) && !useSnapshot && await fingerprint([entry.title, entry.guid, article])
+      // Take the first successful pre-cutover revision as a baseline. No historical
+      // replay solely because a new policy was enabled. Changes use the original ID.
+      const authored = active && (entry.date >= editorSince || approved || article.editorHash ||
+        record.baseline && record.baseline !== digest)
+      if (approved && approved === digest) {
+        if (record.editor || record.article) {
+          delete record.editor
+          clearSnapshot(record)
+          await store.put(key, record)
+        }
+        if (env.BLIZZARD_PUBLISH_SINCE) await recordOfficialCoverage(store, entry, article)
+        continue
+      }
+      if (authored && !useSnapshot) {
+        if (record.article?.editorHash === digest && record.articleVersion === FORMAT_VERSION) {
+          article = record.article
+        } else {
+          clearSnapshot(record)
+          if (record.editor?.digest !== digest) record.editor = { digest, rejects: 0 }
+          if (record.editor.rejects >= 3 || record.editor.retryAt > now) throw new EditorialHold()
+          await store.put(key, record)
+          try {
+            article = await editPatch(env.NEWS_EDITOR, entry, article, record.editor.rejects)
+            if (!article) {
+              record.editor.continuations = (record.editor.continuations ?? 0) + 1
+              if (record.editor.continuations > 8) throw new EditorialHold()
+              await store.put(key, record)
+              editDeferred = signals.deferred = true
+              continue
+            }
+          } catch (error) {
+            if (error instanceof EditorialHold) record.editor.rejects++
+            else {
+              record.editor.outages = (record.editor.outages ?? 0) + 1
+              if (record.editor.outages >= 3) record.editor.retryAt = now + ITEM_RETRY_DELAY
+            }
+            await store.put(key, record)
+            throw new Error('Patch editor could not approve the current revision')
+          }
+          delete record.editor
+          article.editorHash = digest
+          await saveSnapshot(store, record, article)
+        }
+      } else if (authored && !article.editorHash) {
+        throw new PatchSourceError('Patch editor requires current source')
+      } else if (!authored && !article.editorHash) article = await russianArticle(entry, article, fingerprint)
       if (!article) throw new PatchSourceError('Waiting for Russian translation')
       if (!useSnapshot && record.failures) {
         delete record.failures
@@ -786,8 +850,12 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
           article.sections.flatMap(section => section.lines).join('\n'),
           [...withAbilities.abilities, ...(article.items ?? [])]))
         : undefined
-      const renderCompact = () => formatPatch(entry, withAbilities, COMPACT_MESSAGE_BYTES, showSpellIcons, emojis)
-      const payloads = compact ? renderCompact() : formatPatch(entry, withAbilities, Infinity, showSpellIcons, emojis)
+      const render = limit => {
+        const cards = formatPatch(entry, withAbilities, limit, showSpellIcons, emojis)
+        return authored ? checkedCards(cards) : cards
+      }
+      const renderCompact = () => render(COMPACT_MESSAGE_BYTES)
+      const payloads = compact ? renderCompact() : render(Infinity)
       // Discord cannot insert continuations into history. Check both layouts before
       // editing part one, including the fallback used after a rejected large edit.
       const archiveEdit = existingParts && (wasComplete || record.editorialSourceHash) &&
@@ -815,6 +883,10 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
         if (await publish(record, article, renderCompact(), store, webhook, owner, legacy, fetcher)) updates++
       }
       if (updates > before) editedParts += oldParts
+      if (active && !authored && digest && !record.baseline && (await store.get('patch:' + entry.guid))?.hash) {
+        record.baseline = digest
+        await store.put(key, record)
+      }
       await indexPatch(store, env, entry, withAbilities)
       if (!useSnapshot && env.BLIZZARD_PUBLISH_SINCE) await recordOfficialCoverage(store, entry, article)
       if (editorialSourceHash && (await store.get('patch:' + entry.guid))?.hash) {
