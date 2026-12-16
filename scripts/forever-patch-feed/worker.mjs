@@ -11,6 +11,7 @@ import { clearPending, PENDING_ALERT, reportHealth, reportNewsHealth, savePendin
 import { isOfficialGuid, mechanicsCovered, officialPostKey, readOfficialHotfixes } from './official.mjs'
 import { russianArticle } from './russian.mjs'
 import { editPatch, checkedCards, EditorialHold } from './patch-editor.mjs'
+import { reviewPatchDelivery } from './release-patch.mjs'
 
 const RECHECK_AGE = 14 * 24 * 60 * 60 * 1000
 const FORMAT_VERSION = 11
@@ -786,6 +787,7 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
       }
       // Moving to /page/2 or receiving a numbered RSS update is not a text change.
       // Preserve approved prose across a rollback while the original is unchanged.
+      const original = useSnapshot ? undefined : article
       const active = now >= editorSince
       const digest = (active || approved) && !useSnapshot && await fingerprint([entry.title, entry.guid, article])
       // Take the first successful pre-cutover revision as a baseline. No historical
@@ -874,13 +876,29 @@ async function deliver(entries, env, store, webhook, destination, legacy, now, f
         continue
       }
       const before = updates
+      // Check the actual layout, including the compact fallback, before any
+      // pending marker or write. A partial review leaves the feed ETag unset.
+      const publishLayout = async cards => {
+        if (authored && entry.date >= Date.parse(env.FINAL_REVIEW_SINCE)) {
+          cards = await reviewPatchDelivery({
+            env, store, entry, article: withAbilities, source: original, payloads: cards, emojis,
+          })
+          if (cards === null) {
+            editDeferred = signals.deferred = true
+            return false
+          }
+          checkedCards(cards)
+        }
+        if (await publish(record, article, cards, store, webhook, owner, legacy, fetcher)) updates++
+        return true
+      }
       try {
-        if (await publish(record, article, payloads, store, webhook, owner, legacy, fetcher)) updates++
+        if (!await publishLayout(payloads)) continue
       } catch (error) {
         if (compact || !(error instanceof DiscordError) ||
             (error.status !== 413 && !(error instanceof LargeDiscordEditError))) throw error
         await store.put(compactKey, true)
-        if (await publish(record, article, renderCompact(), store, webhook, owner, legacy, fetcher)) updates++
+        if (!await publishLayout(renderCompact())) continue
       }
       if (updates > before) editedParts += oldParts
       if (active && !authored && digest && !record.baseline && (await store.get('patch:' + entry.guid))?.hash) {
@@ -1036,7 +1054,16 @@ async function deliverOfficial(store, webhook, destination, legacy, fetcher, now
     const owner = patchDestination(destination, bot, state, entry.date)
     if (signals.unavailableSender === owner.hookId) continue
     try {
-      if (await publish(record, article, formatPatch(entry, article), store, webhook, owner, legacy, fetcher)) {
+      let payloads = formatPatch(entry, article)
+      if (entry.date >= Date.parse(env.FINAL_REVIEW_SINCE)) {
+        payloads = await reviewPatchDelivery({ env, store, entry, article, source: article, payloads })
+        if (payloads === null) {
+          signals.deferred = true
+          continue
+        }
+        checkedCards(payloads)
+      }
+      if (await publish(record, article, payloads, store, webhook, owner, legacy, fetcher)) {
         updates++
       }
       const current = await store.get(key)
@@ -1106,6 +1133,9 @@ export async function sync(env, store, transport = (url, options) => fetch(url, 
   }
   const webhook = endpoint(env.DISCORD_WEBHOOK)
   const cutoff = Date.parse(env.PUBLISH_SINCE)
+  if (env.FINAL_REVIEW_SINCE && !Number.isFinite(Date.parse(env.FINAL_REVIEW_SINCE))) {
+    throw new Error('Invalid FINAL_REVIEW_SINCE')
+  }
   if (!Number.isFinite(cutoff)) throw new Error('Set PUBLISH_SINCE to the first eligible RSS date')
   if (typeof env.DISCORD_CHANNEL_ID !== 'string' || !SNOWFLAKE.test(env.DISCORD_CHANNEL_ID)) {
     throw new Error('Set DISCORD_CHANNEL_ID')

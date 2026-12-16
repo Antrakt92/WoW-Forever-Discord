@@ -1,3 +1,5 @@
+import { finalCall } from './proof.mjs'
+import { rememberSource, sweepNews } from './release-review.mjs'
 import { retainsDetails } from './coverage.mjs'
 import { renderStory, safeHeadline, safeTranslation, repeatedWord } from './story.mjs'
 import { editStory, editPatch } from './desk.mjs'
@@ -669,7 +671,7 @@ export async function translateWithReview(ai, item, reserve, cloudEditor = false
 
 export async function refresh(storage, ai, startAt, transport = fetch, now = Date.now(), clock = Date.now,
   { discordPublishSince, discordExistingIds, getAbilities, editPublished, cloudEditor = false, solFirst = false,
-    editorialSince, writer = editStory } = {}) {
+    editorialSince, finalDesk, writer = editStory } = {}) {
   const cutover = editorialSince ? Date.parse(editorialSince) : Infinity
   if (editorialSince && (!Number.isFinite(cutover) || !solFirst || !cloudEditor)) throw new Error('Invalid news editor settings')
   const started = clock()
@@ -870,6 +872,7 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
     }
     return true
   }
+  if (finalDesk) finalDesk.reserve = reserve
   // Both new posts and source edits must pass the same editorial policy.
   const compose = async item => {
     if (item.date >= cutover) {
@@ -880,6 +883,7 @@ export async function refresh(storage, ai, startAt, transport = fetch, now = Dat
       try {
         const digest = await writer({ ai, item: input, render, reserve, transport })
         render(digest)
+        if (finalDesk && item.date >= finalDesk.since) await rememberSource(storage, await sourceHash(item), item)
         const { title, description, highlights = [] } = digest
         return { translation: { title, description, highlights } }
       } catch (error) {
@@ -1033,7 +1037,15 @@ export async function runNewsCycle(storage, env, transport = fetch, now = Date.n
     publisherError = new Error('Cannot verify current Discord publisher settings')
     await storage.delete('publisherSettings')
   }
-  const cycle = await refresh(storage, newsAI(env, storage, transport, clock), env.PUBLISH_SINCE, transport, now, clock, {
+  const ai = newsAI(env, storage, transport, clock)
+  if (env.FINAL_REVIEW_SINCE) {
+    const since = Date.parse(env.FINAL_REVIEW_SINCE)
+    if (!Number.isFinite(since) || !(Date.parse(env.EDITORIAL_V2_SINCE) <= since)) throw Error('Invalid final review date')
+    env = { ...env, finalDesk: { ai, since } }
+    await sweepNews(storage, now)
+  }
+  const cycle = await refresh(storage, ai, env.PUBLISH_SINCE, transport, now, clock, {
+    finalDesk: env.finalDesk,
     cloudEditor: env.AI_EDITOR === 'true',
     solFirst: env.NEWS_AI_PROVIDER === 'sol',
     editorialSince: env.EDITORIAL_V2_SINCE,
@@ -1064,7 +1076,7 @@ export async function runNewsCycle(storage, env, transport = fetch, now = Date.n
       const discordPrepared = prepared.filter(awaitingHandoff)
       const discordRevisions = revisions.filter(awaitingHandoff)
       if (discordPrepared.length !== prepared.length || discordRevisions.length !== revisions.length) {
-        await storage.put('news', { ...saved, discordPrepared, discordRevisions })
+        await storage.put('news', { ...await storage.get('news'), discordPrepared, discordRevisions })
       }
     }
   }
@@ -1074,7 +1086,7 @@ export async function runNewsCycle(storage, env, transport = fetch, now = Date.n
   }
   if (delivery) {
     const receipts = (await storage.get('discord-news'))?.receipts ?? {}
-    const blocked = delivery.uncertain > 0 || Object.values(receipts).some(r =>
+    const blocked = delivery.uncertain > 0 || delivery.reviewBlocked || Object.values(receipts).some(r =>
       r.reviewFailure?.count >= 3 && r.reviewFailure.until > now) || (saved && holdHealth(activeHolds(saved), now).overdue) ||
       saved?.queue?.some(item => item.failures >= 3 && now - item.firstSeenAt >= 30 * 60_000)
     await syncNewsIndex(env, storage, saved?.published ?? [], blocked).catch(() => console.warn('News index unavailable'))
@@ -1095,6 +1107,9 @@ export class NewsStore {
       const edit = new URL(request.url).pathname === '/patch' ? editPatch : replayBatch
       try {
         const input = await request.json()
+        if (new URL(request.url).pathname === '/final') {
+          return Response.json(await finalCall(newsAI(env, storage), input))
+        }
         return Response.json(await edit({ ai: newsAI(env, storage), input, storage }))
       } catch (error) {
         if (error?.code === 'PROGRESS') return new Response(null, { status: 202 })
@@ -1180,7 +1195,7 @@ export class NewsStore {
 
 const store = env => env.NEWS.get(env.NEWS.idFromName('forever-news-ru'))
 
-const isEditorialRequest = request => request.method === 'POST' && ['/patch', '/replay'].includes(new URL(request.url).pathname)
+const isEditorialRequest = request => request.method === 'POST' && ['/patch', '/replay', '/final'].includes(new URL(request.url).pathname)
 
 export async function editorialRequest(request, env) {
   if (!isEditorialRequest(request)) return new Response(null, { status: 404 })

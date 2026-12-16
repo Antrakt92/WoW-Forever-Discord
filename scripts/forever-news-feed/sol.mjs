@@ -100,7 +100,7 @@ export function newsAI(env, storage, transport = fetch, clock = Date.now) {
     let result
     try {
       const response = await transport('https://api.openai.com/v1/responses', {
-        method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(desk === 'patch' ? 90000 : 30000),
+        method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(desk === 'patch' || desk === 'final' ? 90000 : 30000),
         headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' }, body,
       })
       if (!response.ok) throw new Error()
@@ -127,6 +127,11 @@ export function newsAI(env, storage, transport = fetch, clock = Date.now) {
 
 export function deskFormat(kind, review) {
   const string = { type: 'string' }
+  if (kind === 'final') return { type: 'json_schema', name: 'final_editor', strict: true,
+    schema: { type: 'object', additionalProperties: false, required: ['verdict', 'edits'],
+      properties: { verdict: { type: 'string', enum: ['OK','EDIT','HOLD'] },
+        edits: { type: 'array', items: { type: 'object', additionalProperties: false,
+          required: ['before','after'], properties: { before: string, after: string } } } } } }
   const list = { type: 'array', items: string }
   const properties = {
     ...(review && { verdict: { type: 'string', enum: ['OK', 'EDIT', 'HOLD'] } }),

@@ -11,6 +11,7 @@ enabled = true
 crons = []
 
 [vars]
+# FINAL_REVIEW_SINCE = "2099-01-01T00:00:00Z"
 # EDITORIAL_V2_SINCE = "2099-01-01T00:00:00Z"
 # NEWS_AI_PROVIDER = "sol"
 AI_EDITOR = "true"

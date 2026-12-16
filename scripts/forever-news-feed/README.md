@@ -63,3 +63,9 @@ Keep schedules off during setup. Deploy the private patch service first without 
 With a funded API key in the news Worker secret `OPENAI_API_KEY`, set `NEWS_AI_PROVIDER = "sol"` and `AI_EDITOR = "true"` there. Set `EDITORIAL_V2_SINCE` in both production vars to the same future UTC timestamp. Check each deployment and the news RSS header `X-Feed-Editorial-Since` before enabling schedules. Both feeds share one local rolling allowance of USD 5 across 32 UTC dates. This estimate does not cap the API account. An exhausted allowance delays delivery.
 
 For eligible articles a second call sees the rendered draft and source. Unverified drafts stay pending. Changed news within the edit window can update the original message. Existing patches establish a baseline on first scan. Subsequent changes use the same receipt. Large patches may take several polls. Private replay never delivers messages but model calls consume budget. For rollback restore the previous patch deployment first, then news, preserving both stores.
+
+## Final Discord review
+
+After setting up both editorial passes, set `FINAL_REVIEW_SINCE` in both production Workers to the same future UTC timestamp at or after `EDITORIAL_V2_SINCE`. Deploy news first. Leave preview disabled. The cutoff applies to source dates. To disable only the extra pass remove this variable on patches first, then news.
+
+Ordinary news keeps two passes. Balance stories and patch messages also receive a final check of the rendered text, icon names and layout metadata. This is a structured preview, not a screenshot. Multi-message patches require an additional cross-check before the first send. Oversized evidence uses excerpts. Wording edits require reapproval, and rejected or unavailable reviews delay delivery. The same API allowance applies. Approvals are cached for two days. News source evidence expires after 14 days. Expired entries are swept on subsequent cycles.

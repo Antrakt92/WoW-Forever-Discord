@@ -38,6 +38,12 @@ function checkedDeltas(visible, issues) {
   })
 }
 
+export function validDeltas(text) {
+  const issues = new Set()
+  checkedDeltas(prose(text), issues)
+  return issues.size === 0
+}
+
 function amounts(text) {
   const found = new Set()
   for (const [raw, number, pct] of text.matchAll(/\b\d{1,2}:\d\d\b|(\d+(?:\.\d+)?)( *%)?/g)) {

@@ -89,7 +89,7 @@ export async function editPatch(editor, entry, article, rejects = 0) {
     if (russian.test(source.title) && title !== source.title) throw new EditorialHold()
     return { ...source, title, lines: source.lines.map((line, n) => checkText(line, target.lines[n])) }
   })
-  return { ...article, sections }
+  return { ...article, sections, ...(result.authority && { reviewAuthority: result.authority }) }
 }
 
 export function checkedCards(cards) {

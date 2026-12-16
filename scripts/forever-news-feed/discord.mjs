@@ -1,4 +1,5 @@
 import { newsLines } from './layout.mjs'
+import { reviewNewsDelivery } from './release-review.mjs'
 import { withEntities } from '../forever-spell-icons/entities.mjs'
 import { newsTransport, checkedNewsEdit, newsFingerprint } from '../forever-spell-icons/publisher.mjs'
 import { newsStatus } from '../forever-spell-icons/status.mjs'
@@ -17,6 +18,23 @@ const MAX_DESCRIPTION = 4096
 const PAYLOAD_ERRORS = new Set([400, 405, 413, 415, 422])
 const DESTINATION_ERRORS = new Set([401, 403, 404])
 const archivedReceiptKey = id => 'discord-news:receipt:' + id
+
+function reviewDue(env, date) {
+  if (!env.FINAL_REVIEW_SINCE) return false
+  const since = Date.parse(env.FINAL_REVIEW_SINCE)
+  if (!Number.isFinite(since) || !Number.isFinite(date)) throw Error('Invalid final review date')
+  return date >= since
+}
+
+// Keep the approved wording only when the original still needs cosmetic repairs.
+// The existing fingerprint check rejects any mismatch on reconstruction.
+function revisedBase(before, after, linked) {
+  if (before.title === after.title && before.description === after.description) return
+  const description = after.description?.replace(/<:wow_[0-9a-f]{24}:\d{17,20}>\u00a0/g, '')
+  const suffix = linked && '\n\n[Подробнее в «Патчи и баланс»](' + linked + ')'
+  return { title: after.title, description: suffix && description?.endsWith(suffix)
+    ? description.slice(0, -suffix.length) : description }
+}
 
 export function readArchivedReceipt(storage, articleId) {
   return storage.get(archivedReceiptKey(articleId))
@@ -221,6 +239,10 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
     if (!revision && !repair) continue
     const card = newsCard(article)
     if (revision) {
+      if (queued.reviewFailures) {
+        delete queued.reviewFailures
+        delete queued.retryAt
+      }
       queued.links = article.sourceBlizzardLinks ?? []
       queued.hint = article.patchHint
       queued.catalogIncomplete = article.catalogIncomplete
@@ -254,6 +276,10 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
   // Keep receipts for any article still able to enter the current publication window.
   const liveIds = new Set(entries.map(article => article.id))
   for (const [id, receipt] of Object.entries(state.receipts)) {
+    if (receipt.reviewBase && now - receipt.at > 48 * ONE_HOUR) {
+      delete receipt.reviewBase
+      pruned = true
+    }
     if (!liveIds.has(id) && now - receipt.at > RETAIN_RECEIPTS) {
       // Checkpoint the compact receipt before evicting it from hot delivery state.
       // A failure between the two writes leaves both copies eligible for deduplication.
@@ -264,7 +290,8 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
   }
   if (!saved || pruned || repaired || restored || additions.length && space) await storage.put(key, state)
   const list = () => Object.entries(state.queue)
-  const result = sent => ({ sent, queued: list().length, uncertain: list().filter(([, item]) => item.sending).length })
+  const result = sent => ({ sent, queued: list().length, uncertain: list().filter(([, item]) => item.sending).length,
+    ...(list().some(([, item]) => item.reviewFailures >= 3) && { reviewBlocked: true }) })
   let activeSender = bot && now >= bot.from ? bot : undefined
   let fallback = false
   // A destination rejection is sender-specific. A 429 has no retryHook and
@@ -383,8 +410,25 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
     attempts++
     const textures = sender && newsTextures(item.card, item.abilities)
     const emojis = sender ? await resolveEmojis(env.NEWS_PUBLISHER ?? env.SPELL_EMOJIS, textures) : undefined
-    const card = withNewsEmojis(structuredClone(item.card), item.abilities, emojis)
+    let card = withNewsEmojis(structuredClone(item.card), item.abilities, emojis)
     const linked = await appendRelatedPatch(env, item.links, card, item.hint)
+    let reviewBase
+    if (reviewDue(env, item.date)) {
+      const article = { id, date: item.date, sourceHash: item.sourceHash, abilities: item.abilities,
+        title: item.card.embeds[0].title, patchHint: item.hint, sourceBlizzardLinks: item.links }
+      try {
+        const before = structuredClone(card.embeds[0])
+        card = await reviewNewsDelivery({ env, storage, article, card, emojis })
+        reviewBase = revisedBase(before, card.embeds[0], linked)
+        delete item.reviewFailures
+      } catch {
+        item.reviewFailures = (item.reviewFailures ?? 0) + 1
+        item.retryAt = currentTime() + (item.reviewFailures >= 3 ? ONE_HOUR : FIVE_MINUTES)
+        await storage.put(key, state)
+        console.warn('Final news review deferred', { id })
+        continue
+      }
+    }
     item.sending = true
     item.sendingHook = activeId
     await storage.put(key, state)
@@ -404,6 +448,7 @@ export async function publishNews(storage, env, published, fetcher = fetch, now 
         ...(!linked && item.sourceHash && (item.links?.length || item.hint) && env.GUILD_CATALOG === 'true' &&
           { linkCheck: currentTime() + 15 * 60_000 }),
         ...(item.sourceHash && { sourceHash: item.sourceHash, cardHash: await newsFingerprint(card.embeds[0]) }) }
+      if (reviewBase && (state.receipts[id].iconRetry || state.receipts[id].linkCheck)) state.receipts[id].reviewBase = reviewBase
       delete state.queue[id]
       sent++
     } else if (PAYLOAD_ERRORS.has(response?.status) || DESTINATION_ERRORS.has(response?.status) || response?.status === 429) {
@@ -515,14 +560,34 @@ export async function reviseNewsCard(storage, env, state, article, updated,
   let pendingHash
   let iconRetry
   let linkIcons
+  let reviewBase
+  let finalApproval
+  const needsReview = reviewDue(env, updated.date)
   if (pending && pending.sourceHash === updated.sourceHash && references(pending.article) === references(updated)) {
     embed = pending.embed
     updated = pending.article
     pendingHash = pending.pendingHash
     iconRetry = pending.iconRetry
     linkIcons = pending.linkIcons
+    reviewBase = pending.reviewBase
+    finalApproval = pending.finalApproval
+    // A replay must use the exact approved body. Never silently replace a
+    // pending write that Discord might already have accepted.
+    if (needsReview && finalApproval !== await newsFingerprint(embed)) {
+      try {
+        const card = await reviewNewsDelivery({ env, storage, article: updated,
+          card: { embeds: [structuredClone(embed)] }, readonly: true })
+        if (await newsFingerprint(card.embeds[0]) !== await newsFingerprint(embed)) return false
+      } catch {
+        return false
+      }
+    }
   } else {
     const base = newsCard(updated)
+    if ((iconsOnly || linkOnly) && receipt.reviewBase) {
+      reviewBase = receipt.reviewBase
+      Object.assign(base.embeds[0], reviewBase)
+    }
     const textures = bot && newsTextures(base, updated.abilities)
     // Never spend the emoji retry budget on a link-only check. Rebuild the
     // original partial set, even if Discord has gained new icons since then.
@@ -538,6 +603,25 @@ export async function reviseNewsCard(storage, env, state, article, updated,
     embed = card.embeds[0]
     if (iconsOnly && (await withoutIcons(embed) !== proof?.textHash ||
         ![...icons.values()].every(code => embed.description?.includes(code)))) return false
+    if (needsReview) {
+      try {
+        const approved = await reviewNewsDelivery({ env, storage, article: updated,
+          card: structuredClone(card), emojis: icons, readonly: linkOnly || iconsOnly })
+        if (linkOnly || iconsOnly) {
+          if (await newsFingerprint(approved.embeds[0]) !== await newsFingerprint(embed)) return false
+        } else {
+          reviewBase = revisedBase(embed, approved.embeds[0], linked)
+          embed = approved.embeds[0]
+        }
+      } catch {
+        const count = (receipt.reviewFailure?.hash === updated.sourceHash ? receipt.reviewFailure.count : 0) + 1
+        receipt.reviewFailure = { hash: updated.sourceHash, count, until: updated.date + 48 * ONE_HOUR }
+        receipt.editRetry = now + (count >= 3 ? ONE_HOUR : FIVE_MINUTES)
+        await storage.put('discord-news', delivery)
+        console.warn('Final news edit review deferred', { id: article.id })
+        return false
+      }
+    }
     if (bot && (updated.catalogIncomplete || icons.size < textures.length) && (!linkOnly || receipt.iconRetry)) {
       iconRetry = await missingIcons(embed, now, linked, linkOnly ? receipt.iconRetry : undefined)
       if (!linked && (updated.patchHint || updated.sourceBlizzardLinks?.length) && env.GUILD_CATALOG === 'true') linkIcons = [...icons]
@@ -552,6 +636,7 @@ export async function reviseNewsCard(storage, env, state, article, updated,
   // Persist the precise candidate before the network call. An uncertain reply can be verified
   // without another translation, even if the model would have produced different wording.
   delivery.newsEdit = { id: article.id, messageId, senderId: owner, previousHash, pendingHash, sourceHash: updated.sourceHash,
+    ...(needsReview && { finalApproval: hash }), ...(reviewBase && { reviewBase }),
     article: updated, embed, ...(iconsOnly && { iconsOnly }), ...(iconRetry && { iconRetry }),
     ...(linkIcons && { linkIcons }), until: now + 48 * ONE_HOUR }
   receipt.editRetry = now + FIVE_MINUTES
@@ -581,6 +666,8 @@ export async function reviseNewsCard(storage, env, state, article, updated,
   else delete receipt.linkIcons
   if ((updated.patchHint || updated.sourceBlizzardLinks?.length) && env.GUILD_CATALOG === 'true' &&
       !embed.description?.includes('](https://discord.com/channels/')) receipt.linkCheck = now + 15 * 60_000
+  if (reviewBase && (receipt.iconRetry || receipt.linkCheck)) receipt.reviewBase = reviewBase
+  else delete receipt.reviewBase
   Object.assign(receipt, { senderId: owner, sourceHash: updated.sourceHash, cardHash: hash })
   // Keep the new source hash and the revised RSS entry together across a Worker restart.
   const commit = async tx => {
@@ -731,7 +818,8 @@ export async function correctPublishedCard(storage, env, saved, fetcher) {
   if (!hookId || !SNOWFLAKE.test(id ?? '') || state.channel !== env.DISCORD_CHANNEL_ID ||
       state.retryAt > Date.now() || state.correctionRetry > Date.now()) return
   const corrected = { ...article, title, description, highlights }
-  const [embed] = newsCard(corrected).embeds
+  const card = newsCard(corrected)
+  const [embed] = card.embeds
   const url = publicationEndpoints(env.DISCORD_NEWS_WEBHOOK.replace('/api/webhooks/', '/api/v10/webhooks/')).message(id)
   const matches = data => confirmed(data, hookId, state.channel) && data.id === id &&
     data.embeds?.length === 1 && data.embeds[0].url === embed.url
@@ -741,6 +829,10 @@ export async function correctPublishedCard(storage, env, saved, fetcher) {
   let response = original
   if (matches(data) && data.embeds[0].description?.includes(defect) &&
       data.embeds[0].description === newsCard(article, { legacy: true }).embeds[0].description && data.embeds[0].title === article.title) {
+    if (reviewDue(env, corrected.date)) {
+      const approved = await reviewNewsDelivery({ env, storage, article: corrected, card: structuredClone(card), readonly: true })
+      if (await newsFingerprint(approved.embeds[0]) !== await newsFingerprint(embed)) return
+    }
     response = await discord(fetcher, url, 'PATCH', { embeds: [embed], allowed_mentions: { parse: [] } })
     data = response?.ok && await response.json()
   }
